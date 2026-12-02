@@ -1,0 +1,6 @@
+# one UPC per layout + a working one for comparison. columns: UPC ZONE PHASE CYCLE
+N_08021_06001_HP A 1 1
+N_04001_02001_MH C 1 2
+N_02008_02001_UP E 1 1
+N_02005_09002_UP E 1 1
+N_01003_02001_KA D 2 1
