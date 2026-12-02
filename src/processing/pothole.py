@@ -194,6 +194,12 @@ def build_image_file_index(image_root: str) -> Dict[Tuple[str, int], Set[str]]:
     return idx
 
 
+def _as_float(v) -> float:
+    """float or NaN. Backup parquets can hold pandas NA (nullable Float64), which float()/astype(float) cannot convert."""
+    num = pd.to_numeric(v, errors="coerce")
+    return float(num) if pd.notna(num) else np.nan
+
+
 def map_pothole_segments(
     df: pd.DataFrame,
     seg: Dict[str, pd.DataFrame],
@@ -215,7 +221,7 @@ def map_pothole_segments(
                 hit = s[dist == dist.min()] if dist.min() <= RAW_SEGMENT_M else hit
             if not hit.empty:
                 h = hit.iloc[0]
-                res.update(lat=h["lat"], lon=h["lon"], date=h["date"])
+                res.update(lat=_as_float(h["lat"]), lon=_as_float(h["lon"]), date=h["date"])
                 names = img_file_idx.get((lane_val, int(h["pos"])), set())
                 if len(names) == 1:
                     res.update(img=next(iter(names)), src="segment_frame_image_file")
@@ -255,8 +261,8 @@ def process_potholes(
             m = map_pothole_segments(df_pothole_d2, seg_index, img_file_idx)
             no_img = df_pothole_d2["Image_Name"].isna()
             df_pothole_d2.loc[no_img, "Image_Name"] = m.loc[no_img, "img"]
-            df_pothole_d2["Latitude"] = df_pothole_d2["Latitude"].fillna(m["lat"].astype(float))
-            df_pothole_d2["Longitude"] = df_pothole_d2["Longitude"].fillna(m["lon"].astype(float))
+            df_pothole_d2["Latitude"] = df_pothole_d2["Latitude"].fillna(pd.to_numeric(m["lat"], errors="coerce").astype(float))
+            df_pothole_d2["Longitude"] = df_pothole_d2["Longitude"].fillna(pd.to_numeric(m["lon"], errors="coerce").astype(float))
             seg_date = pd.to_datetime(m["date"], errors="coerce")
             df_pothole_d2["Survey_Date"] = pd.to_datetime(df_pothole_d2["Survey_Date"], errors="coerce").fillna(seg_date)
             if df_pothole_d2["Survey_Date"].isna().all() and tracker_ctx.get("survey_end_date"):
