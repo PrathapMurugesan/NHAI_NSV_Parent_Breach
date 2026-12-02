@@ -17,6 +17,12 @@ from src.common.logger import get_logger
 logger = get_logger(__name__)
 
 
+def normalize_upc(upc) -> str:
+    """UPC as used in the S3 folder names: slashes become underscores (N/02018/02001/RJ -> N_02018_02001_RJ).
+    Hyphens are kept, some UPCs really contain one (N_08025_05001_JH-RCW)."""
+    return str(upc).strip().replace("/", "_")
+
+
 def parse_env_file(path: str = ".env") -> Dict[str, str]:
     """
     Parse .env file supporting both standard KEY=VAL and bash parameter expansions:
@@ -252,6 +258,7 @@ class PipelineSettings:
         phase = getattr(args, "phase", None) or env.get("PHASE", "2")
         cycle = getattr(args, "cycle", None) or env.get("CYCLE", "1")
         upc = getattr(args, "upc", None) or env.get("UPC", "N_07024_01001_GJ")
+        upc = normalize_upc(upc)                       # N/02018/02001/RJ -> N_02018_02001_RJ (folders use underscores)
         data_root = getattr(args, "data_root", None) or env.get("DATA_ROOT", None)
 
         settings = cls(
