@@ -99,8 +99,11 @@ for line in open(sys.argv[1]):
                     and low.endswith((".xlsx", ".xlsm")):
                 try:
                     sh = sheets(kk, sz)
-                    ps = [(n, r) for n, r in (sh or []) if "pothole" in n.lower()]
-                    line2 += "\n       sheets: " + "; ".join(f"{n}" + (f" ({r} rows)" if r is not None else "") for n, r in sh)
+                    ps = [(n, r) for n, r, _ in (sh or []) if "pothole" in n.lower()]
+                    line2 += "\n       sheets: " + "; ".join(f"{n}" + (f" ({r} rows)" if r is not None else "") for n, r, _ in sh)
+                    for n, r, pk in sh:
+                        if pk is not None:
+                            line2 += f"\n       PEEK '{n}': " + " || ".join(" | ".join(x) for x in pk)
                     pot += [(rel[-50:], n, r) for n, r in ps]
                 except Exception as e:
                     line2 += f"  (cannot read: {e})"
