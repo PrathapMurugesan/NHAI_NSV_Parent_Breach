@@ -93,7 +93,7 @@ for line in open(sys.argv[2]):
                     for i, r in enumerate(ws.iter_rows(values_only=True)):
                         rows.append([str(v)[:22] for v in r if v not in (None, "")][:16])
                         if i >= 5: break
-                    emit(f"     sheet '{ws.title}' dims={ws.dimensions}")
+                    emit(f"     sheet '{ws.title}' dims={ws.calculate_dimension()}")
                     for r in rows: emit("        " + " | ".join(r))
                 wb.close()
         except Exception as e:
