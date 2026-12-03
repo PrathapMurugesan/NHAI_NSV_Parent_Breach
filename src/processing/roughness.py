@@ -163,6 +163,8 @@ def build_roughness_linear_set(
         "total_length": "sum", "affected_length_ca": "sum", "affected_length_irc": "sum",
     }
     c100_agg = c100.groupby(gk100, dropna=False).agg(agg_dict).reset_index().rename(columns={"row_id": "segment_count"})
+    # a row that starts in the bin may end past its edge (rows offset from the 10 m grid after a survey break): keep the bin inside its edges
+    c100_agg["end_chainage"] = c100_agg["end_chainage"].clip(upper=c100_agg["bin_end"])
     # Recompute BI from averaged LWP+RWP IRI
     valid100 = c100_agg["lwp_iri"].notna() & c100_agg["rwp_iri"].notna()
     avg_iri_100 = (c100_agg.loc[valid100, "lwp_iri"] + c100_agg.loc[valid100, "rwp_iri"]) / 2
@@ -181,6 +183,7 @@ def build_roughness_linear_set(
     c1k["parent_end_chainage"] = c1k["parent_start_chainage"] + PARENT_LENGTH_M
     gk1k = ["lane", "parent_start_chainage", "parent_end_chainage"]
     c1k_agg = c1k.groupby(gk1k, dropna=False).agg(agg_dict).reset_index().rename(columns={"row_id": "segment_count"})
+    c1k_agg["end_chainage"] = c1k_agg["end_chainage"].clip(upper=c1k_agg["parent_end_chainage"])
     valid1k = c1k_agg["lwp_iri"].notna() & c1k_agg["rwp_iri"].notna()
     avg_iri_1k = (c1k_agg.loc[valid1k, "lwp_iri"] + c1k_agg.loc[valid1k, "rwp_iri"]) / 2
     c1k_agg.loc[valid1k, "iri_value"] = avg_iri_1k
@@ -197,6 +200,7 @@ def build_roughness_linear_set(
     cca["bin_start"] = (cca["start_chainage"] // ca_iv_m) * ca_iv_m
     cca["bin_end"] = cca["bin_start"] + ca_iv_m
     cca_agg = cca.groupby(["lane", "bin_start", "bin_end"], dropna=False).agg(agg_dict).reset_index().rename(columns={"row_id": "segment_count"})
+    cca_agg["end_chainage"] = cca_agg["end_chainage"].clip(upper=cca_agg["bin_end"])
     validca = cca_agg["lwp_iri"].notna() & cca_agg["rwp_iri"].notna()
     avg_iri_ca = (cca_agg.loc[validca, "lwp_iri"] + cca_agg.loc[validca, "rwp_iri"]) / 2
     cca_agg.loc[validca, "iri_value"] = avg_iri_ca

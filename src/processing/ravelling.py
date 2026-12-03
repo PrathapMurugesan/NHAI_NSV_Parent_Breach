@@ -146,6 +146,8 @@ def build_ravelling_linear_set(
         "total_length": "sum", "affected_length_ca": "sum", "affected_length_irc": "sum",
     }
     c100_agg = c100.groupby(gk100, dropna=False).agg(agg_dict).reset_index().rename(columns={"row_id": "segment_count"})
+    # a row that starts in the bin may end past its edge (rows offset from the 10 m grid after a survey break): keep the bin inside its edges
+    c100_agg["end_chainage"] = c100_agg["end_chainage"].clip(upper=c100_agg["bin_end"])
     lane_area_100 = 3.5 * pd.to_numeric(c100_agg["length_m"], errors="coerce")
     v100 = c100_agg["rav_area_sqm"].notna() & (lane_area_100 > 0)
     c100_agg.loc[v100, "ravelling_area"] = c100_agg.loc[v100, "rav_area_sqm"] / lane_area_100[v100] * 100.0
@@ -157,6 +159,7 @@ def build_ravelling_linear_set(
     c1k["parent_end_chainage"] = c1k["parent_start_chainage"] + PARENT_LENGTH_M
     gk1k = ["lane", "parent_start_chainage", "parent_end_chainage"]
     c1k_agg = c1k.groupby(gk1k, dropna=False).agg(agg_dict).reset_index().rename(columns={"row_id": "segment_count"})
+    c1k_agg["end_chainage"] = c1k_agg["end_chainage"].clip(upper=c1k_agg["parent_end_chainage"])
     lane_area_1k = 3.5 * pd.to_numeric(c1k_agg["length_m"], errors="coerce")
     v1k = c1k_agg["rav_area_sqm"].notna() & (lane_area_1k > 0)
     c1k_agg.loc[v1k, "ravelling_area"] = c1k_agg.loc[v1k, "rav_area_sqm"] / lane_area_1k[v1k] * 100.0

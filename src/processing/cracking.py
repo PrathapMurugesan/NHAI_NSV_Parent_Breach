@@ -348,7 +348,8 @@ def build_cracking_agg_pdf(
 
     for i, ((lane, b), g) in enumerate(d.groupby(["lane", "_bin"], sort=True)):
         first, last = g.iloc[0], g.iloc[-1]
-        st, en = int(g["_st"].min()), int(g["_en"].max())
+        # the last row of a bin may end past the bin edge (rows offset from the 10 m grid after a survey break)
+        st, en = int(g["_st"].min()), min(int(g["_en"].max()), int(b) + int(bin_m))
         seg_len = float(en - st)
         area = float(g["_area"].sum())
         lane_area = 3.5 * seg_len
