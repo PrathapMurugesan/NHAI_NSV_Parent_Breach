@@ -60,9 +60,13 @@ def sheets(k, size):
         res = []
         for ws in wb.worksheets:
             n = None
+            peek = None
             if "pothole" in ws.title.lower():
-                n = sum(1 for r in ws.iter_rows(values_only=True) if any(v not in (None, "") for v in r))
-            res.append((ws.title, n))
+                rws = [r for r in ws.iter_rows(values_only=True) if any(v not in (None, "") for v in r)]
+                n = len(rws)
+                if n <= 6:
+                    peek = [[str(v)[:18] for v in r if v not in (None, "")][:12] for r in rws]
+            res.append((ws.title, n, peek))
         wb.close()
         return res
 
