@@ -381,6 +381,27 @@ def _branch_inventory(upc_root: str) -> Dict[str, Dict[str, Any]]:
     return inv
 
 
+_ROWS_TOLERANCE = 0.9      # a branch needs >= 90 % of the largest branch's rows to count as equally complete
+
+
+def _branch_rows(branch: str) -> Optional[int]:
+    """Row count of the first lane's Roughness_IRI (else Cracking) file of one backup branch; None if it cannot be read."""
+    try:
+        from src.common.fs_utils import read_parquet_df
+        lanes = sorted(d.rstrip("/") for d in list_dir(branch) if d.rstrip("/").split("/")[-1].startswith("Lane="))
+        if not lanes:
+            return None
+        lane_dir = f"{branch}/{lanes[0].split('/')[-1]}"
+        files = sorted(list_dir(lane_dir))
+        for suf in ("_roughness_iri.parquet", "_cracking.parquet"):
+            for f in files:
+                if f.lower().endswith(suf):
+                    return len(read_parquet_df(f"{lane_dir}/{f}"))
+    except Exception as e:
+        logger.debug("row count of %s failed: %s", branch, e)
+    return None
+
+
 def select_backup_dirs(upc_root: str, legacy_base: str) -> Tuple[str, str]:
     """Return (defect_base, patching_base) for one UPC.
 
@@ -402,10 +423,22 @@ def select_backup_dirs(upc_root: str, legacy_base: str) -> Tuple[str, str]:
                         key=lambda t: (-t[0], -int(t[1] or 0), t[2]))
         if not ranked:
             return legacy_base, legacy_base
-        base = ranked[0][2]
+        top = [(d, b) for n, d, b in ranked if n == ranked[0][0]]          # equally complete, latest date first
+        base = top[0][1]
+        if len(top) > 1:
+            # Several projects/uploads hold the same defect kinds: keep only the ones with (nearly) the most data, so a sparse
+            # or partial export never wins just because of its date or name. Same-size uploads still resolve to the latest.
+            rows = {b: _branch_rows(b) for _, b in top}
+            known = [r for r in rows.values() if r]
+            if known:
+                best = max(known)
+                comparable = [(d, b) for d, b in top if rows[b] is None or rows[b] >= _ROWS_TOLERANCE * best]
+                base = comparable[0][1]
+            logger.warning("Backup: equally complete branches (rows of first-lane Roughness/Cracking file): %s",
+                           {b: rows[b] for _, b in top})
         logger.warning("Backup: latest/first branch %s has no defect files - using %s (%d defect kinds)",
                        legacy_base, base, ranked[0][0])
-        full = [b for n, _, b in ranked if n == ranked[0][0] and b != base]
+        full = [b for _, b in top if b != base]
         if full:
             logger.warning("Backup: other branches are equally complete (possible duplicate project): %s", full)
     if legacy is not None and legacy["patching"]:
