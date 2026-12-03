@@ -5,7 +5,7 @@ Only walks Zone=/Phase=/Cycle= directory levels (a few list calls per UPC), no b
 import argparse, os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config.settings import PipelineSettings
-from src.common.fs_utils import list_dir, path_exists
+from src.common.fs_utils import list_dir
 
 out = open(sys.argv[2], "w", encoding="utf-8") if len(sys.argv) > 2 else None
 def emit(s=""):
@@ -16,13 +16,19 @@ def kids(p, prefix):
     return sorted(d.rstrip("/").split("=", 1)[1] for d in list_dir(p) if d.rstrip("/").startswith(prefix))
 
 def existing(root, upc):
-    found = []
+    """Exact UPC folder matches, plus near-miss spellings (same first 3 tokens, e.g. a '-RCW' suffix) - exact names only,
+    because fs_utils.path_exists does a raw prefix match and would report UPC=X-suffix as UPC=X."""
+    stem = "_".join(upc.split("_")[:3])
+    exact, near = [], []
     for z in kids(root, "Zone="):
         for ph in kids(f"{root}/Zone={z}", "Phase="):
             for c in kids(f"{root}/Zone={z}/Phase={ph}", "Cycle="):
-                if path_exists(f"{root}/Zone={z}/Phase={ph}/Cycle={c}/UPC={upc}"):
-                    found.append((z, ph, c))
-    return found
+                for u in kids(f"{root}/Zone={z}/Phase={ph}/Cycle={c}", "UPC="):
+                    if u == upc:
+                        exact.append((z, ph, c))
+                    elif u.startswith(stem) or upc.startswith(u):
+                        near.append((u, z, ph, c))
+    return exact, near
 
 for line in open(sys.argv[1]):
     t = line.split()
@@ -33,8 +39,10 @@ for line in open(sys.argv[1]):
     bk = (s.bronze_nsv_backup_root or os.path.join(s.bronze_s3_root, "Source=NSV_Backup")).rstrip("/")
     emit(f"=== {upc}  requested Zone={z} Phase={p} Cycle={c}")
     for name, root in (("Source=NSV", nsv), ("Source=NSV_Backup", bk)):
-        f = existing(root, upc)
-        emit(f"  {name}: " + (", ".join(f"{a}/{b}/{d}" for a, b, d in f) if f else "NOTHING for this UPC in any zone/phase/cycle")
+        f, near = existing(root, upc)
+        emit(f"  {name}: " + (", ".join(f"{a}/{b}/{d}" for a, b, d in f) if f else "NOTHING for this exact UPC in any zone/phase/cycle")
              + ("   <-- requested one exists" if (z, p, c) in f else "   <-- requested one MISSING"))
+        for u, a, b, d in near:
+            emit(f"      similar UPC folder: {u}  at {a}/{b}/{d}")
     emit()
 if out: out.close()
