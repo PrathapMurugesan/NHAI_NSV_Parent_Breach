@@ -31,7 +31,8 @@ _WID = ("width", "widthmm", "width2")
 
 
 def _norm(c) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(c).lower())
+    # '%' is kept as 'pct' so a '% Area' summary column is never mistaken for a crack-area column ('area')
+    return re.sub(r"[^a-z0-9]", "", str(c).lower().replace("%", "pct"))
 
 
 def _find(df: pd.DataFrame, names) -> Optional[str]:

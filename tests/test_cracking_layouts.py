@@ -51,3 +51,13 @@ def test_bad_lane_skipped_good_lane_kept():
 def test_all_lanes_unusable_gives_empty():
     iri = pd.DataFrame({"Lane": ["R1"] * 2, "Road meter [m]": [1.0, 2.0]})
     assert standardize_cracking_layouts(iri).empty
+
+
+def test_hp_percent_area_side_table_is_not_taken_as_crack_area():
+    n = 30
+    df = pd.DataFrame({"Lane": ["L1"] * n, "Chainage": np.arange(1000.0, 1000.0 + n),
+                       "Cracks Percentage": [10.0] * n,
+                       "% Area": [13.3] + [np.nan] * (n - 1)})          # sparse 100 m summary column
+    out = standardize_cracking_layouts(df)
+    assert list(out["Start_Chainage"]) == [1000, 1010, 1020]            # full per-metre coverage, not 1 segment
+    assert list(out["Percent_Area"]) == [10.0, 10.0, 10.0]
