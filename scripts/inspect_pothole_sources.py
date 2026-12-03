@@ -1,20 +1,21 @@
-"""Read-only (G8): for each UPC show where pothole data lives in Bronze Source=NSV and what Silver resolved.
+"""Read-only (G8): for each UPC, what pothole data exists in Bronze Source=NSV and what Silver's own loaders read from it.
     python3 scripts/inspect_pothole_sources.py batches/g8_diag.txt [out.txt]
-Per UPC: resolved D2/D4 dirs (+ whether they exist), every parquet under the UPC whose name has 'pothole' (rows, key columns),
-the D4 / D2 file lists, and a verdict. Nothing is written to S3."""
+Per UPC (compact): SILVER-LOAD line (rows the D4 and D2 loaders return today), then each distinct pothole-named parquet
+(basename tail, rows, ALL columns, first row) and the D2 sheets that score >= 0.85. The last block is a one-line-per-UPC table.
+Nothing is written to S3."""
 import argparse, os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config.settings import PipelineSettings
-from src.common.fs_utils import walk_files, list_dir, read_parquet_df
-from src.processing.pothole import _pothole_sheet_score
+from src.common.fs_utils import walk_files, read_parquet_df
+from src.ingestion.d4_loader import load_d4_potholes
+from src.processing.pothole import load_d2_potholes, _pothole_sheet_score
 
 out = open(sys.argv[2], "w", encoding="utf-8") if len(sys.argv) > 2 else None
 def emit(s=""):
     print(s)
     if out: out.write(s + "\n")
 
-def short(p, base): return p[len(base) + 1:] if p.startswith(base) else p
-
+table = []
 for line in open(sys.argv[1]):
     t = line.split()
     if len(t) < 4 or t[0].startswith("#"): continue
@@ -23,25 +24,30 @@ for line in open(sys.argv[1]):
     root = s.bronze_nsv_root or os.path.join(s.bronze_s3_root, "Source=NSV")
     base = f"{root.rstrip('/')}/Zone={z}/Phase={p}/Cycle={c}/UPC={upc}"
     files = walk_files(base)
-    emit(f"=== {upc} {z}/{p}/{c}: {len(files)} object(s) under Source=NSV")
-    emit(f"  resolved d4: {short(s.d4_dir, base)}")
-    emit(f"  resolved d2: {short(s.d2_dir, base)}")
-    d4f = [f for f in files if "Deliverable - 4" in f]
-    d2f = [f for f in files if "Deliverable - 2" in f]
-    emit(f"  D4 files: {len(d4f)}  " + "; ".join(sorted({os.path.basename(f)[:60] for f in d4f})[:6]))
-    emit(f"  D2 files: {len(d2f)}")
-    pot = [f for f in files if f.endswith(".parquet") and "pothole" in f.lower()]
-    verdict = "NO pothole-named parquet anywhere"
-    for f in pot:
+    try: n4 = len(load_d4_potholes(s.d4_dir))
+    except Exception as e: n4 = f"ERR {e}"
+    try:
+        d2df, d2f = load_d2_potholes(s.d2_dir); n2 = len(d2df)
+    except Exception as e: n2, d2f = f"ERR {e}", None
+    emit(f"=== {upc} {z}/{p}/{c}  SILVER-LOAD d4={n4} d2={n2}  d2_file={(d2f or '-')[-70:]}")
+    seen, kinds = set(), set()
+    for f in sorted(files):
+        if not (f.endswith(".parquet") and "pothole" in f.lower()): continue
+        name = os.path.basename(f)
+        d = "D4" if "Deliverable - 4" in f else "D3" if "Deliverable - 3" in f else "D2" if "Deliverable - 2" in f else "??"
+        if (d, name) in seen: continue
+        seen.add((d, name)); kinds.add(d)
         try:
             df = read_parquet_df(f)
-            info = f"{len(df)} rows; cols={list(df.columns)[:10]}"
+            row0 = {k: (str(v)[:25]) for k, v in df.iloc[0].items()} if len(df) else {}
+            emit(f"  [{d}] ...{name[-75:]}  rows={len(df)}\n       cols={list(df.columns)}\n       row0={row0}")
         except Exception as e:
-            info = f"unreadable: {e}"
-        emit(f"  POTHOLE FILE {short(f, base)[-150:]} -> {info}")
-        verdict = "pothole file(s) exist - see rows"
-    d2score = sorted(((_pothole_sheet_score(os.path.basename(f)), os.path.basename(f)[-70:]) for f in d2f if f.endswith(".parquet")), reverse=True)[:3]
-    emit(f"  best D2 sheet scores (need >=0.85): {d2score}")
-    emit(f"  VERDICT: {verdict}")
+            emit(f"  [{d}] ...{name[-75:]} unreadable: {e}")
+    d2sc = sorted({(round(_pothole_sheet_score(os.path.basename(f)), 2), os.path.basename(f)[-60:])
+                   for f in files if "Deliverable - 2" in f and f.endswith(".parquet")}, reverse=True)[:2]
+    emit(f"  top D2 sheet scores (need >=0.85): {d2sc}")
     emit()
+    table.append((upc, f"{z}/{p}/{c}", n4, n2, ",".join(sorted(kinds)) or "none"))
+emit("##### SUMMARY upc | z/p/c | d4_rows | d2_rows | pothole-named files in")
+for r in table: emit("SUM " + " | ".join(map(str, r)))
 if out: out.close()
