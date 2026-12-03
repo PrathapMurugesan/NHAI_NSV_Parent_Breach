@@ -36,12 +36,25 @@ for line in open(sys.argv[1]):
         if not (f.endswith(".parquet") and "pothole" in f.lower()): continue
         name = os.path.basename(f)
         d = "D4" if "Deliverable - 4" in f else "D3" if "Deliverable - 3" in f else "D2" if "Deliverable - 2" in f else "??"
-        if (d, name) in seen: continue
-        seen.add((d, name)); kinds.add(d)
+        key = (d, f.split("/Deliverable=")[0][-24:], name)
+        if key in seen: continue
+        seen.add(key); kinds.add(d)
         try:
             df = read_parquet_df(f)
-            row0 = {k: (str(v)[:25]) for k, v in df.iloc[0].items()} if len(df) else {}
-            emit(f"  [{d}] ...{name[-75:]}  rows={len(df)}\n       cols={list(df.columns)}\n       row0={row0}")
+            part = "/".join(x for x in f.split("/") if x.startswith(("year=", "month=", "day=")))
+            resolved = s.d4_dir if d == "D4" else s.d2_dir if d == "D2" else ""
+            where = "IN-resolved-dir" if resolved and f.startswith(resolved.rstrip("/") + "/") else ("other-date" if d != "D3" else "")
+            extra = ""
+            if d == "D3":
+                cc = next((c for c in df.columns if str(c).lower().replace("\n", " ").strip() in ("no. of potholes", "count", "no of potholes")), None)
+                if cc is not None:
+                    v = pd.to_numeric(df[cc], errors="coerce")
+                    extra = f"  count col '{cc}': segments>0 = {int((v > 0).sum())}, total = {int(v.fillna(0).sum())}"
+                elif "Condition" in df.columns:
+                    extra = "  Condition: " + str(df["Condition"].astype(str).str.slice(0, 24).value_counts().head(3).to_dict())
+            emit(f"  [{d}] {part} {where} ...{name[-55:]}  rows={len(df)}{extra}")
+            if d != "D3":
+                emit(f"       cols={list(df.columns)}")
         except Exception as e:
             emit(f"  [{d}] ...{name[-75:]} unreadable: {e}")
     d2sc = sorted({(round(_pothole_sheet_score(os.path.basename(f)), 2), os.path.basename(f)[-60:])
