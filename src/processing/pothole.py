@@ -125,7 +125,13 @@ def load_d2_potholes(d2_base: str) -> Tuple[pd.DataFrame, Optional[str]]:
     if not cands:
         return pd.DataFrame(), None
 
-    score, n_ok, f, df = sorted(cands, key=lambda x: (-x[0], -x[1]))[0]
+    # A sheet that adds delamination to the potholes ('Potholes (With Delamination)') is a different, wider defect list
+    # than the pothole list itself ('... (Without Delamination)' or plain 'Potholes'), so it only wins when it is the only one.
+    def _with_delam(fname: str) -> bool:
+        low = fname.lower()
+        return "delaminat" in low and "without" not in low
+
+    score, n_ok, f, df = sorted(cands, key=lambda x: (_with_delam(x[2]), -x[0], -x[1]))[0]
     out = df.copy()
     ch = _coalesce(out, ("chainage",), numeric=True).astype(float)
     from_km = _coalesce(out, ("from_ch_km",), ("from", "km"), numeric=True)

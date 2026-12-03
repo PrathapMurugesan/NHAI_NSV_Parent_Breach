@@ -55,3 +55,22 @@ def test_older_upload_used_when_latest_has_no_pothole_sheet(tmp_path):
     pd.DataFrame({"Chainage": [405030.9], "Lane No.": ["L1"], "Severity": ["Low"]}).to_parquet(old_d2 / "ZC_X_Potholes.parquet")
     out, f = load_d2_potholes_any_date(new_d2.as_posix())
     assert len(out) == 1 and f.endswith("Potholes.parquet")
+
+
+def test_without_delamination_sheet_preferred_over_with(tmp_path):
+    d = tmp_path / "d2"
+    d.mkdir()
+    big = pd.DataFrame({"Chainage": [1000.0 + i for i in range(50)], "Lane No.": ["L1"] * 50, "Severity": ["Low"] * 50})
+    small = big.head(5)
+    big.to_parquet(d / "ZC_X_Comparison_Potholes (With Delamination).parquet")
+    small.to_parquet(d / "ZC_X_Comparison_Potholes (Without Delamination).parquet")
+    out, f = load_d2_potholes(d.as_posix())
+    assert len(out) == 5 and "Without" in f
+
+
+def test_with_delamination_used_when_it_is_the_only_sheet(tmp_path):
+    d = tmp_path / "d2"
+    d.mkdir()
+    pd.DataFrame({"Chainage": [1000.0, 1010.0], "Lane No.": ["L1", "L1"]}).to_parquet(d / "ZC_X_Potholes (With Delamination).parquet")
+    out, _ = load_d2_potholes(d.as_posix())
+    assert len(out) == 2
