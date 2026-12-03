@@ -169,6 +169,35 @@ def load_d2_potholes(d2_base: str) -> Tuple[pd.DataFrame, Optional[str]]:
     return out, f
 
 
+_DATE_RE = re.compile(r"year=(\d+)/month=(\d+)/day=(\d+)")
+
+
+def load_d2_potholes_any_date(d2_base: str) -> Tuple[pd.DataFrame, Optional[str]]:
+    """D2 pothole sheets from the latest upload; when that upload has none (a later re-upload may carry only some
+    of the deliverables), the other upload dates of the same UPC are tried, newest first."""
+    df, f = load_d2_potholes(d2_base)
+    if not df.empty or not d2_base or "/year=" not in d2_base:
+        return df, f
+    upc_root = d2_base.split("/year=")[0]
+    try:
+        d2_dirs = {}
+        for p in (x.replace("\\", "/") for x in walk_files(upc_root)):
+            if "Deliverable - 2" in p and p.endswith(".parquet"):
+                m = _DATE_RE.search(p)
+                d2_dirs[p.rsplit("/", 1)[0]] = tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+    except Exception as e:
+        logger.debug(f"D2 date search skipped: {e}")
+        return df, f
+    for d, _ in sorted(d2_dirs.items(), key=lambda kv: kv[1], reverse=True):
+        if d.rstrip("/") == d2_base.rstrip("/"):
+            continue
+        df, f = load_d2_potholes(d)
+        if not df.empty:
+            logger.warning("D2 pothole sheet not in the latest upload - taken from an earlier one: %s", d)
+            return df, f
+    return pd.DataFrame(), None
+
+
 def build_segment_index(df_seg: pd.DataFrame) -> Dict[str, pd.DataFrame]:
     """Index 10m backup segments by lane for image name and coordinate matching."""
     seg: Dict[str, pd.DataFrame] = {}
@@ -269,7 +298,7 @@ def process_potholes(
 
     # Use D2 fallback if D4 has no pothole rows
     if df_pothole_raw.empty:
-        df_pothole_d2, _ = load_d2_potholes(d2_base)
+        df_pothole_d2, _ = load_d2_potholes_any_date(d2_base)
         if not df_pothole_d2.empty:
             m = map_pothole_segments(df_pothole_d2, seg_index, img_file_idx)
             no_img = df_pothole_d2["Image_Name"].isna()

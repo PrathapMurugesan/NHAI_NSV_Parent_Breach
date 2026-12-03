@@ -43,3 +43,15 @@ def test_clean_single_layout_still_loads(tmp_path):
                        "Max Depth (in mm)": [22.8], "Average Depth (in mm)": [12.7], "Severity": ["Low"]})
     out, _ = load_d2_potholes(_write(tmp_path, df, "ZC_P1_C1_N_X_Potholes (With Delamination).parquet"))
     assert len(out) == 1 and out["Average_Depth_mm"].iloc[0] == 12.7 and out["Area_sq_m"].iloc[0] == 0.018
+
+
+def test_older_upload_used_when_latest_has_no_pothole_sheet(tmp_path):
+    from src.processing.pothole import load_d2_potholes_any_date
+    root = tmp_path / "UPC=X"
+    new_d2 = root / "year=2026" / "month=09" / "day=12" / "Deliverable=Deliverable - 2"
+    old_d2 = root / "year=2026" / "month=08" / "day=04" / "Deliverable=Deliverable - 2"
+    new_d2.mkdir(parents=True); old_d2.mkdir(parents=True)
+    pd.DataFrame({"a": [1]}).to_parquet(new_d2 / "ZC_X_Comparison_Roughness.parquet")
+    pd.DataFrame({"Chainage": [405030.9], "Lane No.": ["L1"], "Severity": ["Low"]}).to_parquet(old_d2 / "ZC_X_Potholes.parquet")
+    out, f = load_d2_potholes_any_date(new_d2.as_posix())
+    assert len(out) == 1 and f.endswith("Potholes.parquet")
