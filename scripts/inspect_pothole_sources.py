@@ -4,6 +4,7 @@ Per UPC (compact): SILVER-LOAD line (rows the D4 and D2 loaders return today), t
 (basename tail, rows, ALL columns, first row) and the D2 sheets that score >= 0.85. The last block is a one-line-per-UPC table.
 Nothing is written to S3."""
 import argparse, os, sys
+import pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config.settings import PipelineSettings
 from src.common.fs_utils import walk_files, read_parquet_df

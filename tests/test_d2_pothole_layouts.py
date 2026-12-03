@@ -1,0 +1,45 @@
+"""G8: D2 pothole sheets that hold two layouts in one file (empty lower-case export columns + the real values in
+'AREA' / 'Lane Number' / 'LRP_CHAINAGE') must load, not be dropped."""
+import numpy as np
+import pandas as pd
+
+from src.processing.pothole import load_d2_potholes
+
+NA = pd.NA
+
+
+def _write(tmp_path, df, name="ZC_P1_C1_N_X_Comparison as per CA_Potholes.parquet"):
+    d = tmp_path / "d2"
+    d.mkdir()
+    df.to_parquet(d / name)
+    return str(d)
+
+
+def test_mixed_layout_pb_style(tmp_path):
+    df = pd.DataFrame({
+        "chainage": [12664, 12700], "severity": ["Moderate", "Low"], "lane_no": [NA, NA], "area_sq_m": [NA, NA],
+        "AREA": [0.044, 0.02], "AVE_DEPTH": [15.8, 10.0], "MAX_DEPTH": [30.0, 20.0], "Lane Number": ["L1", "R2"],
+    })
+    out, f = load_d2_potholes(_write(tmp_path, df))
+    assert f is not None and len(out) == 2
+    assert out["Lane"].tolist() == ["L1", "R2"]
+    assert out["Area_sq_m"].tolist() == [0.044, 0.02]
+    assert out["Max_Depth_mm"].tolist() == [30.0, 20.0]
+    assert out["Start_Chainage"].tolist() == [12664, 12700]
+
+
+def test_chainage_only_in_lrp_column(tmp_path):
+    df = pd.DataFrame({
+        "severity": ["Moderate\n"], "chainage": [NA], "lane_no": [NA], "AREA": [0.009],
+        "Lane Number": ["L3"], "LRP_CHAINAGE": [595843.0],
+    })
+    out, _ = load_d2_potholes(_write(tmp_path, df))
+    assert len(out) == 1 and out["Start_Chainage"].iloc[0] == 595843
+    assert out["Severity"].iloc[0] == "Moderate" and out["Lane"].iloc[0] == "L3"
+
+
+def test_clean_single_layout_still_loads(tmp_path):
+    df = pd.DataFrame({"Chainage": [405030.9], "Lane No.": ["L1"], "Area (in Sq m)": [0.018],
+                       "Max Depth (in mm)": [22.8], "Average Depth (in mm)": [12.7], "Severity": ["Low"]})
+    out, _ = load_d2_potholes(_write(tmp_path, df, "ZC_P1_C1_N_X_Potholes (With Delamination).parquet"))
+    assert len(out) == 1 and out["Average_Depth_mm"].iloc[0] == 12.7 and out["Area_sq_m"].iloc[0] == 0.018
