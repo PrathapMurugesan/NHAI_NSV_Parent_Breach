@@ -10,7 +10,7 @@ import argparse
 import os
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Tuple
 
 from src.common.logger import get_logger
 
@@ -116,6 +116,7 @@ class PipelineSettings:
     d3_dir: str = ""
     d4_dir: str = ""
     backup_base_dir: str = ""
+    patching_base_dir: str = ""
     deliverable_dir: str = ""
     image_upload_base_url: str = "https://nhaidhms-stage-api.dic.org.in"
     silver_output_dir: str = "./output"
@@ -165,6 +166,7 @@ class PipelineSettings:
                 self.backup_base_dir = find_lane_parent(backup_date_path) or backup_date_path
             else:
                 self.backup_base_dir = backup_root
+            self.backup_base_dir, self.patching_base_dir = select_backup_dirs(backup_root, self.backup_base_dir)
 
             self.deliverable_dir = os.path.join(
                 self.data_root,
@@ -210,6 +212,7 @@ class PipelineSettings:
                 self.backup_base_dir = find_lane_parent(backup_date_path) or backup_date_path
             else:
                 self.backup_base_dir = backup_upc_root
+            self.backup_base_dir, self.patching_base_dir = select_backup_dirs(backup_upc_root, self.backup_base_dir)
 
             self.deliverable_dir = os.path.join(
                 self.nsv_downloads_root,
@@ -349,6 +352,67 @@ def find_deliverable_parent(base: str) -> str:
         pass
 
     return base
+
+
+_DEFECT_SUFFIXES = ("_roughness_iri.parquet", "_rutting.parquet", "_raveling.parquet", "_cracking.parquet")
+_PATCH_SUFFIX = "_patching.parquet"
+
+
+def _branch_inventory(upc_root: str) -> Dict[str, Dict[str, Any]]:
+    """Group every lane parquet under a UPC backup folder by branch (= path before '/Lane=')."""
+    import re
+    inv: Dict[str, Dict[str, Any]] = {}
+    for f in walk_files(upc_root, [".parquet"]):
+        norm = f.replace("\\", "/")
+        idx = norm.find("/Lane=")
+        if idx < 0:
+            continue
+        branch = f[:idx]
+        low = norm.lower()
+        d = inv.setdefault(branch, {"defects": set(), "patching": False, "date": ""})
+        for suf in _DEFECT_SUFFIXES:
+            if low.endswith(suf):
+                d["defects"].add(suf)
+        if low.endswith(_PATCH_SUFFIX):
+            d["patching"] = True
+        m = re.search(r"year=(\d+)/month=(\d+)/day=(\d+)", norm)
+        if m:
+            d["date"] = "%04d%02d%02d" % tuple(int(x) for x in m.groups())
+    return inv
+
+
+def select_backup_dirs(upc_root: str, legacy_base: str) -> Tuple[str, str]:
+    """Return (defect_base, patching_base) for one UPC.
+
+    Legacy behaviour (latest date, first lane folder) is kept whenever that branch holds defect files, so surveys that
+    already work are untouched. Only when it holds none (e.g. the latest date has only Patching, or a sibling Project=
+    branch is the one with the lane files) the branch with the most defect kinds - then latest date - is used instead.
+    """
+    try:
+        inv = _branch_inventory(upc_root)
+    except Exception as e:
+        logger.debug("backup branch scan failed: %s", e)
+        return legacy_base, legacy_base
+    norm = lambda p: str(p).replace("\\", "/").rstrip("/")
+    legacy = inv.get(next((b for b in inv if norm(b) == norm(legacy_base)), ""), None)
+    if legacy is not None and legacy["defects"]:
+        base = legacy_base
+    else:
+        ranked = sorted(((len(v["defects"]), v["date"], b) for b, v in inv.items() if v["defects"]),
+                        key=lambda t: (-t[0], -int(t[1] or 0), t[2]))
+        if not ranked:
+            return legacy_base, legacy_base
+        base = ranked[0][2]
+        logger.warning("Backup: latest/first branch %s has no defect files - using %s (%d defect kinds)",
+                       legacy_base, base, ranked[0][0])
+        full = [b for n, _, b in ranked if n == ranked[0][0] and b != base]
+        if full:
+            logger.warning("Backup: other branches are equally complete (possible duplicate project): %s", full)
+    if legacy is not None and legacy["patching"]:
+        patch = legacy_base
+    else:
+        patch = base if inv.get(base, {}).get("patching") else next((b for b, v in inv.items() if v["patching"]), base)
+    return base, patch
 
 
 def find_lane_parent(base: str) -> Optional[str]:

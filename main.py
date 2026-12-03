@@ -348,7 +348,7 @@ def _run_pipeline(settings: PipelineSettings) -> Dict[str, Any]:
 
     # 7. PCI, Road Condition, NH Ratings, and Cracking Severity
     logger.info("[Step 7/10] Computing PCI, Road Conditions, and Ratings...")
-    patching_10m = load_patching_data(settings.backup_base_dir)
+    patching_10m = load_patching_data(settings.patching_base_dir or settings.backup_base_dir)
     pci_lookups = calculate_pci(output_dfs, patching_10m=patching_10m)
     output_dfs = backfill_pci_to_outputs(output_dfs, pci_lookups)
 
