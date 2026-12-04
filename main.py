@@ -517,6 +517,7 @@ def _run_pipeline(settings: PipelineSettings, collect: Optional[Dict[str, Any]] 
         val_results = Validator(
             new_outputs=silver_outputs, source_dfs=output_dfs, upc=settings.upc, zone=settings.zone,
             phase=str(settings.phase), cycle=int(settings.cycle), ca_intervals=ca_intervals, ca_thresholds=ca_threshold_map,
+            stretch=collect["n"],
         ).validate_all()
         collect.update(tables=silver_outputs, val=val_results, run_date=run_date)
         return {'status': 'STRETCH_BUILT', 'upc': settings.upc,

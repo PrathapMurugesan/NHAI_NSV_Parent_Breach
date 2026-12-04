@@ -64,7 +64,9 @@ class Validator:
         cycle: int,
         ca_intervals: Optional[Dict[str, int]] = None,
         ca_thresholds: Optional[Dict[str, float]] = None,
+        stretch: Optional[int] = None,
     ):
+        self.stretch_tag = f"_S{int(stretch)}" if stretch else ""      # multi-stretch survey: IDs carry _S<n> after the cycle
         self.new_outputs = new_outputs
         self.source_dfs = source_dfs
         self.upc = upc
@@ -269,7 +271,7 @@ class Validator:
                 exp = np.where(lane.fillna('').str.startswith('L'), 'LHS', np.where(lane.fillna('').str.startswith('R'), 'RHS', None))
                 self._rec('V10 Lane', 'side follows the lane (L -> LHS, R -> RHS)', t, len(C), int((C['side'].to_numpy() != exp).sum()))
             self._rec('V10 Lane', 'parent_id = <UPC>_P<phase>_C<cycle>_<lane>_<start>_<end>', t, len(C),
-                      int((C['parent_id'].astype(str) != [f"{self.upc}_P{self.phase}_C{self.cycle}_{ln}_{int(x)}_{int(x) + PARENT_LENGTH_M}"
+                      int((C['parent_id'].astype(str) != [f"{self.upc}_P{self.phase}_C{self.cycle}{self.stretch_tag}_{ln}_{int(x)}_{int(x) + PARENT_LENGTH_M}"
                                                           for ln, x in zip(lane, b.fillna(-1))]).sum()))
             br = pd.to_numeric(C.get('breach_flag', 0), errors='coerce').fillna(0).astype(int) == 1
             has_def = C['defect_id'].notna() & (C['defect_id'].astype(str) != '') if 'defect_id' in C.columns else pd.Series(False, index=C.index)
