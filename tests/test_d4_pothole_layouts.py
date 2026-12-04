@@ -68,3 +68,16 @@ def test_all_empty_lane_column_no_longer_crashes(tmp_path, monkeypatch):
     monkeypatch.setattr(d4_loader, "read_parquet_df", lambda path: df)
     out = load_d4_potholes(str(d4))
     assert out["Lane"].tolist() == ["Unknown", "Unknown"]
+
+
+def test_title_row_inside_the_sheet_is_not_a_pothole(tmp_path, monkeypatch):
+    d4 = tmp_path / "d4"
+    d4.mkdir()
+    (d4 / "x_Potholes.parquet").write_text("x")
+    df = _mixed(3)
+    title = {c: PROJ for c in df.columns if " > " in c}
+    df = pd.concat([pd.DataFrame([title]), df.iloc[:0], df], ignore_index=True)
+    df.loc[0, [c for c in df.columns if " > " not in c]] = None
+    monkeypatch.setattr(d4_loader, "read_parquet_df", lambda path: df)
+    out = load_d4_potholes(str(d4))
+    assert out["Lane"].tolist() == ["L1", "R1", "L2"]

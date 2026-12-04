@@ -131,6 +131,19 @@ def load_d4_potholes(d4_base: str) -> pd.DataFrame:
     dt_c      = _d4_pick(d4cols, "datetime") or _d4_pick(d4cols, "date")
     side_c    = _d4_pick(d4cols, "side")
 
+    # Title / sub-header rows that sit inside the data (lane cell holds a section name, chainage and area are text) are not potholes
+    if lane_c:
+        lane_ok = df_pothole_raw[lane_c].astype("object").map(normalize_lane).fillna("").astype(str).str.match(r"^[LR]\d+$")
+        has_num = pd.Series(False, index=df_pothole_raw.index)
+        for c in (from_km_c, from_m_c, chain_c, area_c):
+            if c:
+                has_num |= pd.to_numeric(df_pothole_raw[c], errors="coerce").notna()
+        stray = ~lane_ok & ~has_num
+        if stray.any():
+            logger.warning(f"D4 potholes: dropped {int(stray.sum())} title/header row(s) (no lane, no chainage, no area), e.g. "
+                           f"{str(df_pothole_raw.loc[stray, lane_c].iloc[0])[:80]!r}")
+            df_pothole_raw = df_pothole_raw[~stray].reset_index(drop=True)
+
     # Compute Start_Chainage
     if from_km_c and from_m_c:
         km_vals = pd.to_numeric(df_pothole_raw[from_km_c], errors="coerce").fillna(0).astype(int)
