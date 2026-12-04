@@ -69,6 +69,33 @@ def _pick(cols: List[str], *alts: Tuple[str, ...]) -> Optional[str]:
     return None
 
 
+def _cols(cols: List[str], *alts: Tuple[str, ...]) -> List[str]:
+    """Every column matching any keyword group, in group order (a group's first hit first); no duplicates."""
+    found: List[str] = []
+    for kws in alts:
+        for c in cols:
+            cl = str(c).lower().replace("\n", " ")
+            if all(k in cl for k in kws) and c not in found:
+                found.append(c)
+    return found
+
+
+def _coalesce(df: pd.DataFrame, *alts: Tuple[str, ...], numeric: bool = False) -> Optional[pd.Series]:
+    """One Series from all columns that mean the same thing: first column's value, gaps filled from the next ones.
+    Some D2 sheets hold two layouts in one file (lower-case export columns that are empty + the real values in
+    'AREA' / 'Lane Number' / 'LRP_CHAINAGE'), so taking only the first matching column drops every row."""
+    cs = _cols(list(df.columns), *alts)
+    if not cs:
+        return None
+    out = None
+    for c in cs:
+        v = pd.to_numeric(df[c], errors="coerce") if numeric else df[c].astype("object")
+        if not numeric:
+            v = v.map(lambda x: x if pd.notna(x) and str(x).strip() else None)
+        out = v if out is None else out.combine_first(v)
+    return out
+
+
 def load_d2_potholes(d2_base: str) -> Tuple[pd.DataFrame, Optional[str]]:
     """Load best fuzzy-matched D2 pothole sheet standardized to D4 columns."""
     if not d2_base or not path_exists(d2_base):
@@ -87,73 +114,94 @@ def load_d2_potholes(d2_base: str) -> Tuple[pd.DataFrame, Optional[str]]:
         except Exception:
             continue
 
-        ch_c = _pick(list(df.columns), ("chainage",))
-        ln_c = _pick(list(df.columns), ("lane",))
-        if not ch_c or not ln_c:
+        ch_s = _coalesce(df, ("chainage",), numeric=True)
+        ln_s = _coalesce(df, ("lane_no",), ("lane number",), ("lane",))
+        if ch_s is None or ln_s is None:
             continue
-        n_ok = pd.to_numeric(df[ch_c], errors="coerce").notna().sum()
+        n_ok = int((ch_s.notna() & ln_s.notna()).sum())
         if n_ok:
             cands.append((score, n_ok, f, df))
 
     if not cands:
         return pd.DataFrame(), None
 
-    score, n_ok, f, df = sorted(cands, key=lambda x: (-x[0], -x[1]))[0]
-    cols = list(df.columns)
-    c = {
-        "chainage": _pick(cols, ("chainage",)),
-        "from_km": _pick(cols, ("from_ch_km",), ("from", "km")),
-        "from_m":  _pick(cols, ("from_ch_m",), ("from", "meter")),
-        "lane":    _pick(cols, ("lane_no",), ("lane number",), ("lane",)),
-        "area":    _pick(cols, ("area_sq_m",), ("area",)),
-        "maxd":    _pick(cols, ("max", "depth")),
-        "avgd":    _pick(cols, ("average", "depth"), ("ave", "depth"), ("avg", "depth")),
-        "sev":     _pick(cols, ("severity",)),
-        "type":    _pick(cols, ("type_of_defect",), ("type", "defect")),
-        "lat":     _pick(cols, ("latitude",)),
-        "lon":     _pick(cols, ("longitude",)),
-        "img":     _pick(cols, ("image",)),
-        "date":    _pick(cols, ("datetime",), ("date",)),
-        "side":    _pick(cols, ("side",)),
-    }
+    # A sheet that adds delamination to the potholes ('Potholes (With Delamination)') is a different, wider defect list
+    # than the pothole list itself ('... (Without Delamination)' or plain 'Potholes'), so it only wins when it is the only one.
+    def _with_delam(fname: str) -> bool:
+        low = fname.lower()
+        return "delaminat" in low and "without" not in low
 
+    score, n_ok, f, df = sorted(cands, key=lambda x: (_with_delam(x[2]), -x[0], -x[1]))[0]
     out = df.copy()
-    ch = pd.to_numeric(out[c["chainage"]], errors="coerce").astype(float)
-    if c["from_km"] and c["from_m"]:
-        alt = (pd.to_numeric(out[c["from_km"]], errors="coerce").astype(float) * 1000
-               + pd.to_numeric(out[c["from_m"]], errors="coerce").astype(float))
-        ch = ch.fillna(alt)
+    ch = _coalesce(out, ("chainage",), numeric=True).astype(float)
+    from_km = _coalesce(out, ("from_ch_km",), ("from", "km"), numeric=True)
+    from_m = _coalesce(out, ("from_ch_m",), ("from", "meter"), numeric=True)
+    if from_km is not None and from_m is not None:
+        ch = ch.fillna(from_km.astype(float) * 1000 + from_m.astype(float))
     if ch.dropna().lt(1000).all():
         ch = ch * 1000  # chainage was in km
 
+    def _num(*alts):
+        s_ = _coalesce(out, *alts, numeric=True)
+        return s_.astype(float) if s_ is not None else np.nan
+
+    def _txt(*alts):
+        s_ = _coalesce(out, *alts)
+        if s_ is None:
+            return pd.Series([None] * len(out), dtype="object")
+        return s_.map(lambda v: str(v).strip() if pd.notna(v) and str(v).strip() else None)
+
     out["Start_Chainage"] = ch
-    out["Lane"] = out[c["lane"]].map(normalize_lane) if c["lane"] else "Unknown"
+    lane = _txt(("lane_no",), ("lane number",), ("lane",))
+    out["Lane"] = lane.map(lambda v: normalize_lane(v) if v is not None else None)
     out = out.dropna(subset=["Start_Chainage", "Lane"]).reset_index(drop=True)
     out["Start_Chainage"] = out["Start_Chainage"].round().astype("int64")
     out["End_Chainage"] = out["Start_Chainage"]
 
-    def _num(key: str):
-        return pd.to_numeric(out[c[key]], errors="coerce").astype(float) if c[key] else np.nan
-
-    def _txt(key: str):
-        if not c[key]:
-            return pd.Series([None] * len(out), dtype="object")
-        return out[c[key]].astype("object").map(lambda v: str(v).strip() if pd.notna(v) and str(v).strip() else None)
-
-    out["Area_sq_m"] = _num("area")
-    out["Max_Depth_mm"] = _num("maxd")
-    out["Average_Depth_mm"] = _num("avgd")
-    out["Severity"] = _txt("sev")
-    out["Type_of_Defect"] = _txt("type").fillna("Potholes")
-    out["Latitude"] = _num("lat")
-    out["Longitude"] = _num("lon")
-    out["Image_Name"] = _txt("img")
-    out["Survey_Date"] = pd.to_datetime(out[c["date"]], errors="coerce") if c["date"] else pd.NaT
+    out["Area_sq_m"] = _num(("area_sq_m",), ("area",))
+    out["Max_Depth_mm"] = _num(("max", "depth"))
+    out["Average_Depth_mm"] = _num(("average", "depth"), ("ave", "depth"), ("avg", "depth"))
+    out["Severity"] = _txt(("severity",))
+    out["Type_of_Defect"] = _txt(("type_of_defect",), ("type", "defect")).fillna("Potholes")
+    out["Latitude"] = _num(("latitude",))
+    out["Longitude"] = _num(("longitude",))
+    out["Image_Name"] = _txt(("image",))
+    date_s = _coalesce(out, ("datetime",), ("date",))
+    out["Survey_Date"] = pd.to_datetime(date_s, errors="coerce") if date_s is not None else pd.NaT
     side_from_lane = out["Lane"].map(lambda l: {"Increasing": "LHS", "Decreasing": "RHS"}.get(lane_to_direction(l)))
-    out["Side"] = _txt("side").fillna(side_from_lane)
+    out["Side"] = _txt(("side",)).fillna(side_from_lane)
     out["Pothole_Source"] = "D2"
     logger.info(f"Loaded D2 pothole fallback: '{_sheet_token(f)}' ({len(out)} rows) from {f}")
     return out, f
+
+
+_DATE_RE = re.compile(r"year=(\d+)/month=(\d+)/day=(\d+)")
+
+
+def load_d2_potholes_any_date(d2_base: str) -> Tuple[pd.DataFrame, Optional[str]]:
+    """D2 pothole sheets from the latest upload; when that upload has none (a later re-upload may carry only some
+    of the deliverables), the other upload dates of the same UPC are tried, newest first."""
+    df, f = load_d2_potholes(d2_base)
+    if not df.empty or not d2_base or "/year=" not in d2_base:
+        return df, f
+    upc_root = d2_base.split("/year=")[0]
+    try:
+        d2_dirs = {}
+        for p in (x.replace("\\", "/") for x in walk_files(upc_root)):
+            if "Deliverable - 2" in p and p.endswith(".parquet"):
+                m = _DATE_RE.search(p)
+                d2_dirs[p.rsplit("/", 1)[0]] = tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+    except Exception as e:
+        logger.debug(f"D2 date search skipped: {e}")
+        return df, f
+    for d, _ in sorted(d2_dirs.items(), key=lambda kv: kv[1], reverse=True):
+        if d.rstrip("/") == d2_base.rstrip("/"):
+            continue
+        df, f = load_d2_potholes(d)
+        if not df.empty:
+            logger.warning("D2 pothole sheet not in the latest upload - taken from an earlier one: %s", d)
+            return df, f
+    return pd.DataFrame(), None
 
 
 def build_segment_index(df_seg: pd.DataFrame) -> Dict[str, pd.DataFrame]:
@@ -194,6 +242,12 @@ def build_image_file_index(image_root: str) -> Dict[Tuple[str, int], Set[str]]:
     return idx
 
 
+def _as_float(v) -> float:
+    """float or NaN. Backup parquets can hold pandas NA (nullable Float64), which float()/astype(float) cannot convert."""
+    num = pd.to_numeric(v, errors="coerce")
+    return float(num) if pd.notna(num) else np.nan
+
+
 def map_pothole_segments(
     df: pd.DataFrame,
     seg: Dict[str, pd.DataFrame],
@@ -215,7 +269,7 @@ def map_pothole_segments(
                 hit = s[dist == dist.min()] if dist.min() <= RAW_SEGMENT_M else hit
             if not hit.empty:
                 h = hit.iloc[0]
-                res.update(lat=h["lat"], lon=h["lon"], date=h["date"])
+                res.update(lat=_as_float(h["lat"]), lon=_as_float(h["lon"]), date=h["date"])
                 names = img_file_idx.get((lane_val, int(h["pos"])), set())
                 if len(names) == 1:
                     res.update(img=next(iter(names)), src="segment_frame_image_file")
@@ -250,13 +304,13 @@ def process_potholes(
 
     # Use D2 fallback if D4 has no pothole rows
     if df_pothole_raw.empty:
-        df_pothole_d2, _ = load_d2_potholes(d2_base)
+        df_pothole_d2, _ = load_d2_potholes_any_date(d2_base)
         if not df_pothole_d2.empty:
             m = map_pothole_segments(df_pothole_d2, seg_index, img_file_idx)
             no_img = df_pothole_d2["Image_Name"].isna()
             df_pothole_d2.loc[no_img, "Image_Name"] = m.loc[no_img, "img"]
-            df_pothole_d2["Latitude"] = df_pothole_d2["Latitude"].fillna(m["lat"].astype(float))
-            df_pothole_d2["Longitude"] = df_pothole_d2["Longitude"].fillna(m["lon"].astype(float))
+            df_pothole_d2["Latitude"] = df_pothole_d2["Latitude"].fillna(pd.to_numeric(m["lat"], errors="coerce").astype(float))
+            df_pothole_d2["Longitude"] = df_pothole_d2["Longitude"].fillna(pd.to_numeric(m["lon"], errors="coerce").astype(float))
             seg_date = pd.to_datetime(m["date"], errors="coerce")
             df_pothole_d2["Survey_Date"] = pd.to_datetime(df_pothole_d2["Survey_Date"], errors="coerce").fillna(seg_date)
             if df_pothole_d2["Survey_Date"].isna().all() and tracker_ctx.get("survey_end_date"):

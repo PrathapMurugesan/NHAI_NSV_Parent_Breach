@@ -1,0 +1,2 @@
+# G5 re-run of the HP survey after the '% Area' fix. columns: UPC ZONE PHASE CYCLE
+N_08021_06001_HP A 1 1

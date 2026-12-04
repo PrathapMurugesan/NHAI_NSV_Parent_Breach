@@ -24,6 +24,7 @@ from typing import Any, Dict, Tuple, Optional, List
 from src.common.logger import logger
 from src.ingestion.backup_loader import load_backup_lane_parquets, discover_lane_folders
 from src.ingestion.d4_loader import load_d4_potholes
+from src.ingestion.cracking_layouts import standardize_cracking_layouts
 
 
 def crack_condition_from_pct(value: Any, ca_crack_pct: float = 10.0) -> Optional[str]:
@@ -116,7 +117,8 @@ def load_all_raw_defects(
     df_rutting_raw, _ = load_backup_lane_parquets(backup_base, "_Rutting.parquet")
     df_ravelling_raw, _ = load_backup_lane_parquets(backup_base, "_Raveling.parquet")
 
-    # Standardize Cracking
+    # Standardize Cracking (raw vendor layouts -> 10 m template; no-op when Percent_Area is already there)
+    df_cracking_raw = standardize_cracking_layouts(df_cracking_raw)
     if not df_cracking_raw.empty:
         df_cracking_raw.rename(columns={
             "LANE": "Lane", "Percent_Area": "Cracking", "cracking_image_name": "Image_Name",

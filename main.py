@@ -19,7 +19,7 @@ import pandas as pd
 # Add project root to sys.path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from config.settings import PipelineSettings
+from config.settings import PipelineSettings, normalize_upc
 from config.table_schema import TableSchemaManager
 from src.common.logger import setup_logger, get_logger
 from src.common.exceptions import DLMPipelineError, ConfigurationError, DataIngestionError
@@ -119,6 +119,32 @@ def write_batch_summary(summary_path: str, batch_file: str, results: List[Tuple[
     os.makedirs(os.path.dirname(summary_path), exist_ok=True)
     with open(summary_path, "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines).rstrip() + "\n")
+
+
+REQUIRED_MODULES = ("openpyxl", "pyarrow", "boto3")
+
+
+def check_dependencies() -> List[str]:
+    """Modules the run needs but this Python does not have (checked once, before any survey starts)."""
+    import importlib
+    missing = []
+    for name in REQUIRED_MODULES:
+        try:
+            importlib.import_module(name)
+        except ImportError:
+            missing.append(name)
+    return missing
+
+
+def parse_batch_entry(entry: str, base_settings: PipelineSettings) -> Tuple[str, str, str, str]:
+    """One batch line -> (upc, zone, phase, cycle). Accepts 'UPC ZONE PHASE CYCLE' or 'ZONE PHASE CYCLE UPC';
+    the UPC token is the one that has '_' or '/' in it, written either way (N/02018/02001/RJ or N_02018_02001_RJ)."""
+    parts = entry.split()
+    if len(parts) >= 4:
+        if "_" in parts[0] or "/" in parts[0]:
+            return normalize_upc(parts[0]), parts[1], parts[2], parts[3]
+        return normalize_upc(parts[3]), parts[0], parts[1], parts[2]
+    return normalize_upc(entry), base_settings.zone, base_settings.phase, base_settings.cycle
 
 
 def run_pipeline(settings: PipelineSettings) -> Dict[str, Any]:
@@ -322,7 +348,7 @@ def _run_pipeline(settings: PipelineSettings) -> Dict[str, Any]:
 
     # 7. PCI, Road Condition, NH Ratings, and Cracking Severity
     logger.info("[Step 7/10] Computing PCI, Road Conditions, and Ratings...")
-    patching_10m = load_patching_data(settings.backup_base_dir)
+    patching_10m = load_patching_data(settings.patching_base_dir or settings.backup_base_dir)
     pci_lookups = calculate_pci(output_dfs, patching_10m=patching_10m)
     output_dfs = backfill_pci_to_outputs(output_dfs, pci_lookups)
 
@@ -488,6 +514,12 @@ def main():
         summary_path = os.path.splitext(batch_log_path)[0] + "_summary.txt"
     setup_logger(level=base_settings.log_level, log_file=base_settings.log_file)
 
+    missing_modules = check_dependencies()
+    if missing_modules:                                  # stop now, not 18 tables later inside every survey
+        logger.error("Missing Python module(s): %s. Install with:  pip install -r requirements.txt  "
+                     "(in the same venv that runs main.py)", ", ".join(missing_modules))
+        sys.exit(2)
+
     if args.batch_file and os.path.exists(args.batch_file):
         with open(args.batch_file, 'r') as f:
             upcs = [line.strip() for line in f if line.strip() and not line.startswith('#')]
@@ -498,14 +530,7 @@ def main():
         for index, entry in enumerate(upcs, start=1):
             logger.info("SURVEY START %d/%d: %s", index, len(upcs), entry)
             try:
-                parts = entry.split()
-                if len(parts) >= 4:
-                    if parts[0].startswith('N_') or '_' in parts[0]:
-                        upc_val, z_val, p_val, c_val = parts[0], parts[1], parts[2], parts[3]
-                    else:
-                        z_val, p_val, c_val, upc_val = parts[0], parts[1], parts[2], parts[3]
-                else:
-                    upc_val, z_val, p_val, c_val = entry, base_settings.zone, base_settings.phase, base_settings.cycle
+                upc_val, z_val, p_val, c_val = parse_batch_entry(entry, base_settings)
 
                 upc_settings = PipelineSettings.from_cli(
                     argparse.Namespace(
@@ -524,6 +549,15 @@ def main():
                 error_text = traceback.format_exc()
                 results.append((entry, "FAIL", error_text))
                 logger.error("SURVEY FAILED %d/%d: %s\n%s", index, len(upcs), entry, error_text)
+            except (KeyboardInterrupt, SystemExit):
+                # Ctrl+C / kill / tmux closed: keep what is known and say which surveys did not run
+                results.append((entry, "INTERRUPTED", "run stopped while this survey was running - run it again"))
+                results += [(e, "NOT RUN", None) for e in upcs[index:]]
+                logger.error("BATCH INTERRUPTED at survey %d/%d (%s); %d survey(s) not run", index, len(upcs), entry, len(upcs) - index)
+                if summary_path:
+                    write_batch_summary(summary_path, args.batch_file, results)
+                    logger.info("Batch summary written to %s", summary_path)
+                raise
         succeeded = sum(1 for _, status, _ in results if status == "SUCCESS")
         failed = len(results) - succeeded
         logger.info("========== BATCH SUMMARY ==========")

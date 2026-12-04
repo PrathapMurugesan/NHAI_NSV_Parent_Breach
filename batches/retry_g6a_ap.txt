@@ -1,0 +1,2 @@
+# G6a: AP has two projects with different density; re-run after the density tie-break. columns: UPC ZONE PHASE CYCLE
+N_02004_13002_AP D 1 1
