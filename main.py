@@ -46,6 +46,7 @@ from src.ingestion.d1_loader import load_d1_context
 from src.ingestion.d3_loader import load_d3_conditions
 from src.ingestion.d4_loader import load_d4_potholes
 from src.ingestion.bronze_loader import load_all_raw_defects
+from src.ingestion.stretches import discover_stretches
 
 # Processing
 from src.processing.pothole import process_potholes
@@ -76,7 +77,8 @@ from src.output.csv_exporter import export_to_csv
 from src.validation.validator import Validator
 from src.validation.validation_report import generate_validation_summary, save_validation_report
 from src.output.run_logs import RunLog, logs_root
-from src.output.id_keys import apply_run_key, run_key
+from src.common.fs_utils import write_file_bytes
+from src.output.id_keys import apply_run_key, run_key, apply_stretch_key, offset_display_ids, max_display_counter
 
 logger = get_logger("dlm_pipeline")
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -136,6 +138,11 @@ def check_dependencies() -> List[str]:
     return missing
 
 
+def batch_wants_stretches(entry: str) -> bool:
+    """A batch line may end with the word STRETCHES: 'UPC ZONE PHASE CYCLE STRETCHES'."""
+    return any(t.lower() in ("stretches", "stretch", "multi") for t in entry.split()[1:])
+
+
 def parse_batch_entry(entry: str, base_settings: PipelineSettings) -> Tuple[str, str, str, str]:
     """One batch line -> (upc, zone, phase, cycle). Accepts 'UPC ZONE PHASE CYCLE' or 'ZONE PHASE CYCLE UPC';
     the UPC token is the one that has '_' or '/' in it, written either way (N/02018/02001/RJ or N_02018_02001_RJ)."""
@@ -153,12 +160,83 @@ def run_pipeline(settings: PipelineSettings) -> Dict[str, Any]:
     <silver UPC root>/dlm_logs/ (also when the run fails).
     """
     with RunLog(settings) as run:
-        run.result = _run_pipeline(settings)
+        stretches = discover_stretches(settings) if settings.multi_stretch else []
+        if settings.multi_stretch and len(stretches) < 2:
+            logger.warning("Stretch option is on but %d stretch(es) were found - running the survey as a single one", len(stretches))
+        run.result = _run_stretches(settings, stretches) if len(stretches) >= 2 else _run_pipeline(settings)
         return run.result
 
 
-def _run_pipeline(settings: PipelineSettings) -> Dict[str, Any]:
-    """The ten steps of one UPC."""
+def _run_stretches(settings: PipelineSettings, stretches: List[Any]) -> Dict[str, Any]:
+    """Build every stretch of the survey on its own (its own D1 - D4 and lane files), then append the tables and write them
+    once under the UPC folder. IDs / display numbers carry the stretch number, the DQ checks are those of each stretch."""
+    import dataclasses
+    logger.info("=" * 80)
+    logger.info("MULTI-STRETCH SURVEY %s P%s C%s: %d stretches", settings.upc, settings.phase, settings.cycle, len(stretches))
+    for st in stretches:
+        logger.info("  S%d  project : %s | stretch folder : %s (%s) | backup : %s", st.n, st.project, st.stretch_name,
+                    st.nsv_date, st.backup_base)
+    parts: List[Tuple[Any, Dict[str, Any]]] = []
+    offset = 0
+    for st in stretches:
+        logger.info("=" * 80)
+        logger.info("STRETCH S%d/%d: %s", st.n, len(stretches), st.project)
+        s_i = dataclasses.replace(
+            settings, multi_stretch=False, d1_dir=st.d_dirs.get(1, ""), d2_dir=st.d_dirs.get(2, ""),
+            d3_dir=st.d_dirs.get(3, ""), d4_dir=st.d_dirs.get(4, ""),
+            backup_base_dir=st.backup_base, patching_base_dir=st.patching_base)
+        coll: Dict[str, Any] = {"n": st.n, "display_offset": offset}
+        _run_pipeline(s_i, collect=coll)
+        offset = max(offset, max_display_counter(coll["tables"]))
+        parts.append((st, coll))
+
+    tables: Dict[str, pd.DataFrame] = {}
+    for name in parts[0][1]["tables"]:
+        frames = [c["tables"][name] for _, c in parts if c["tables"].get(name) is not None]
+        full = [f for f in frames if not f.empty]
+        tables[name] = pd.concat(full, ignore_index=True) if full else frames[0]
+    val_parts = []
+    for st, c in parts:
+        v = c["val"].copy()
+        if not v.empty:
+            det = v["detail"] if "detail" in v.columns else pd.Series([""] * len(v), index=v.index)
+            v["detail"] = [f"[S{st.n}] " + (d if isinstance(d, str) else "") for d in det]
+            val_parts.append(v)
+    val_all = pd.concat(val_parts, ignore_index=True) if val_parts else pd.DataFrame()
+
+    writer = TableWriter(output_dir=settings.silver_output_dir)
+    writer.write_all(tables, upc=settings.upc, phase=str(settings.phase), cycle=int(settings.cycle))
+    logger.info("Parquet persistence complete: %d tables written (all %d stretches)", len(tables), len(parts))
+    save_validation_report(val_all, f"{logs_root(settings.silver_output_dir)}/dq_report.csv")
+    save_validation_report(val_all, os.path.join(
+        settings.validation_report_dir, f"validation_{settings.upc}_P{settings.phase}_C{settings.cycle}.csv"))
+    n_fail = int((val_all['status'] == 'FAIL').sum()) if not val_all.empty else 0
+    if n_fail:
+        logger.warning("DQ: %d check(s) FAILED - see %s/dq_report.csv ([S<n>] in the detail column = stretch)",
+                       n_fail, logs_root(settings.silver_output_dir))
+    # which stretch is which
+    q = lambda x: '"' + str(x).replace('"', "'") + '"'
+    rows = ["stretch,project,nsv_stretch_folder,nsv_upload,backup_branch,rows"]
+    for st, c in parts:
+        rows.append(",".join([f"S{st.n}", q(st.project), q(st.stretch_name), st.nsv_date, q(st.backup_base),
+                              str(sum(len(v) for v in c["tables"].values() if v is not None))]))
+    write_file_bytes(f"{logs_root(settings.silver_output_dir)}/stretch_map.csv", ("\n".join(rows) + "\n").encode("utf-8"))
+
+    excel_path = os.path.join(settings.validation_report_dir, f"DLM_KPI_NEW_{settings.upc}_P{settings.phase}_C{settings.cycle}_"
+                                                              f"{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx")
+    export_to_excel(tables, excel_path, validation_df=val_all)
+    csv_dir = os.path.join(settings.exports_dir, f"{settings.upc}_P{settings.phase}_C{settings.cycle}")
+    export_to_csv(tables, csv_dir)
+    logger.info("PIPELINE COMPLETED SUCCESSFULLY FOR UPC: %s (%d stretches)", settings.upc, len(parts))
+    return {'status': 'SUCCESS', 'upc': settings.upc, 'tables': list(tables.keys()), 'excel_export': excel_path,
+            'csv_export_dir': csv_dir, 'stretches': len(parts),
+            'validation_summary': val_all['status'].value_counts().to_dict() if not val_all.empty else {},
+            'rows': int(sum(len(v) for v in tables.values() if v is not None))}
+
+
+def _run_pipeline(settings: PipelineSettings, collect: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The ten steps of one UPC. With collect (one stretch of a multi-stretch survey): steps 1 - 9 and the validation run,
+    the tables are handed back in collect instead of being written (see _run_stretches)."""
     logger.info("=" * 80)
     logger.info("STARTING DLM EXTRACTION PIPELINE")
     logger.info("UPC: %s | Zone: %s | Phase: %s | Cycle: %s", settings.upc, settings.zone, settings.phase, settings.cycle)
@@ -403,6 +481,11 @@ def _run_pipeline(settings: PipelineSettings) -> Dict[str, Any]:
     for tbl in list(silver_outputs.keys()):
         silver_outputs[tbl] = enforce_table_schema(silver_outputs[tbl], tbl)
 
+    if collect is not None:
+        # a stretch of a multi-stretch survey: IDs and display numbers must not repeat in the other stretches
+        silver_outputs = apply_stretch_key(silver_outputs, settings.upc, collect["n"])
+        silver_outputs = offset_display_ids(silver_outputs, collect.get("display_offset", 0))
+
     # 9. Defect Images & CDN Upload
     logger.info("[Step 9/10] Processing Defect Image Uploads...")
     # upload log next to the UPC's tables: an image already on the CDN is never uploaded again
@@ -429,6 +512,15 @@ def _run_pipeline(settings: PipelineSettings) -> Dict[str, Any]:
     silver_outputs, id_changed = apply_run_key(silver_outputs, settings.upc, settings.phase, settings.cycle)
     logger.info("Record IDs now start with %s_: %d ID values updated in %d tables",
                 run_key(settings.upc, settings.phase, settings.cycle), sum(id_changed.values()), len(id_changed))
+
+    if collect is not None:
+        val_results = Validator(
+            new_outputs=silver_outputs, source_dfs=output_dfs, upc=settings.upc, zone=settings.zone,
+            phase=str(settings.phase), cycle=int(settings.cycle), ca_intervals=ca_intervals, ca_thresholds=ca_threshold_map,
+        ).validate_all()
+        collect.update(tables=silver_outputs, val=val_results, run_date=run_date)
+        return {'status': 'STRETCH_BUILT', 'upc': settings.upc,
+                'rows': int(sum(len(v) for v in silver_outputs.values() if v is not None))}
 
     # Write tables to Parquet
     writer = TableWriter(output_dir=settings.silver_output_dir)
@@ -539,6 +631,7 @@ def main():
                         cycle=c_val,
                         upc=upc_val,
                         data_root=base_settings.data_root,
+                        multi_stretch=batch_wants_stretches(entry),
                     ),
                     env_file=args.env_file,
                 )

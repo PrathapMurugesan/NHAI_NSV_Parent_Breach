@@ -108,6 +108,11 @@ class PipelineSettings:
     # Optional local data root override (for testing/local execution)
     data_root: Optional[str] = None
 
+    # Several stretches in one survey (same UPC / phase / cycle, different projects): opt-in per survey, see src/ingestion/stretches.py
+    multi_stretch: bool = False
+    nsv_upc_root: str = ""        # .../Source=NSV/Zone=/Phase=/Cycle=/UPC=<UPC>   (all upload dates and Stretch= folders below it)
+    backup_upc_root: str = ""     # .../Source=NSV_Backup/Zone=/Phase=/Cycle=/UPC=<UPC>   (all Project= branches below it)
+
     # Pipeline runtime paths
     tracker_excel_path: str = ""
     tracker_sheet_name: str = ""
@@ -143,6 +148,7 @@ class PipelineSettings:
                 f"Cycle={self.cycle}",
                 f"UPC={self.upc}",
             )
+            self.nsv_upc_root = nsv_root
             nsv_date = find_latest_date_partition(nsv_root)
             upc_base = os.path.join(nsv_root, nsv_date) if nsv_date else nsv_root
             deliverable_base = find_deliverable_parent(upc_base)
@@ -160,6 +166,7 @@ class PipelineSettings:
                 f"Cycle={self.cycle}",
                 f"UPC={self.upc}",
             )
+            self.backup_upc_root = backup_root
             backup_date = find_latest_date_partition(backup_root)
             if backup_date:
                 backup_date_path = os.path.join(backup_root, backup_date)
@@ -189,6 +196,7 @@ class PipelineSettings:
                 f"Cycle={self.cycle}",
                 f"UPC={self.upc}",
             )
+            self.nsv_upc_root = nsv_upc_root
             nsv_date = find_latest_date_partition(nsv_upc_root)
             upc_base = os.path.join(nsv_upc_root, nsv_date) if nsv_date else nsv_upc_root
             deliv_parent = find_deliverable_parent(upc_base)
@@ -206,6 +214,7 @@ class PipelineSettings:
                 f"Cycle={self.cycle}",
                 f"UPC={self.upc}",
             )
+            self.backup_upc_root = backup_upc_root
             backup_date = find_latest_date_partition(backup_upc_root)
             if backup_date:
                 backup_date_path = os.path.join(backup_upc_root, backup_date)
@@ -282,6 +291,8 @@ class PipelineSettings:
             tracker_s3=env.get("TRACKER_S3", ""),
             batch_log_s3=env.get("BATCH_LOG_S3", ""),
             data_root=data_root,
+            multi_stretch=bool(getattr(args, "multi_stretch", False))
+            or env.get("NSV_MULTI_STRETCH", "").lower() in ("1", "true", "yes"),
             image_upload_base_url=env.get("IMAGE_UPLOAD_BASE_URL", "https://nhaidhms-stage-api.dic.org.in"),
             log_level=env.get("LOG_LEVEL", "INFO"),
             log_file=env.get("LOG_FILE", None),
