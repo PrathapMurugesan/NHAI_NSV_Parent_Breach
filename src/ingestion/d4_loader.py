@@ -13,6 +13,7 @@ Preserves all business logic:
 """
 
 import os
+import re
 import pandas as pd
 from typing import List, Optional
 from src.common.logger import logger
@@ -30,6 +31,45 @@ def _d4_pick(cols: List[str], *keywords: str) -> Optional[str]:
         if all(kw.lower() in cl for kw in keywords):
             return col
     return None
+
+
+_ALIAS = {"areainsqm": "areasqm", "maxdepthinmm": "maxdepthmm", "averagedepthinmm": "averagedepthmm"}
+
+
+def _layout_key(col) -> str:
+    """'Lane No. > Multai-... section of NH-347' and 'lane_no' -> 'laneno' (the text before ' > ', letters and digits only)."""
+    k = re.sub(r"[^a-z0-9]", "", str(col).split(" > ")[0].lower())
+    return _ALIAS.get(k, k)
+
+
+def merge_duplicate_layouts(df: pd.DataFrame) -> pd.DataFrame:
+    """Some D4 pothole sheets hold two layouts in one file: the lower-case export columns (lane_no, chainage, from_ch_km ...)
+    are empty and the real values sit in the vendor headers ('Lane No. > <project>', 'FROM_CH_KM > 152 i.e the Kilometer > <project>').
+    Columns that mean the same thing are merged into one (first column's value, gaps filled from the others), so the loader
+    does not read the empty one. A sheet with a single layout is returned unchanged."""
+    groups = {}
+    for c in df.columns:
+        groups.setdefault(_layout_key(c), []).append(c)
+    if not any(len(v) > 1 for v in groups.values()):
+        return df
+    df = df.copy()
+    for cs in groups.values():
+        if len(cs) < 2:
+            continue
+        base = min(cs, key=lambda c: (" > " in str(c), list(df.columns).index(c)))
+        blank = lambda x: x if pd.notna(x) and str(x).strip() else None
+        merged = None
+        for c in [base] + [x for x in cs if x != base]:
+            v = df[c].astype("object").map(blank)
+            merged = v if merged is None else merged.combine_first(v)
+        was = df[base]
+        if pd.api.types.is_datetime64_any_dtype(was):
+            merged = pd.to_datetime(merged, errors="coerce")
+        elif pd.api.types.is_numeric_dtype(was):
+            merged = pd.to_numeric(merged, errors="coerce")
+        df[base] = merged
+        df = df.drop(columns=[c for c in cs if c != base])
+    return df
 
 
 def load_d4_potholes(d4_base: str) -> pd.DataFrame:
@@ -63,6 +103,7 @@ def load_d4_potholes(d4_base: str) -> pd.DataFrame:
         cols_lower = {c.lower() for c in df_part.columns}
         if not (cols_lower & _MIN_DEFECT_COLS):
             continue
+        df_part = merge_duplicate_layouts(df_part)
         child_frames.append(df_part)
         logger.info(f"Loaded D4 potholes from {pf} ({len(df_part)} rows)")
 
@@ -120,7 +161,8 @@ def load_d4_potholes(d4_base: str) -> pd.DataFrame:
     else:
         df_pothole_raw["End_Chainage"] = df_pothole_raw["Start_Chainage"]
 
-    df_pothole_raw["Lane"] = df_pothole_raw[lane_c].map(normalize_lane).fillna("Unknown") if lane_c else "Unknown"
+    df_pothole_raw["Lane"] = (df_pothole_raw[lane_c].astype("object").map(normalize_lane).fillna("Unknown")
+                              if lane_c else "Unknown")
 
     remap = {}
     if lat_c: remap[lat_c] = "Latitude"
