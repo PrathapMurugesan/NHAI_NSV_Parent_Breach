@@ -116,7 +116,27 @@ def pick_branch(cands: List[Dict]) -> Dict:
         if known:
             best = max(known)
             top = [c for c in top if rows[c["branch"]] is None or rows[c["branch"]] >= _ROWS_TOLERANCE * best]
+    if len(top) > 1:
+        # a branch can hold all rows but empty values (e.g. the Rigid copy next to the Flexible one): prefer the one with real values
+        vals = {c["branch"]: _branch_values(c["branch"]) for c in top}
+        top = sorted(top, key=lambda c: (-vals[c["branch"]], -c["date"], c["branch"]))
     return top[0]
+
+
+def _branch_values(branch: str) -> int:
+    """How many rows of the first lane's Roughness_IRI file hold a real value (first IRI column, else first numeric one); 0 if unreadable."""
+    try:
+        import pandas as pd
+        from src.common.fs_utils import list_dir, read_parquet_df
+        lanes = sorted(d.rstrip("/").split("/")[-1] for d in list_dir(branch) if d.rstrip("/").split("/")[-1].startswith("Lane="))
+        ld = f"{branch}/{lanes[0]}"
+        f = next(x for x in sorted(list_dir(ld)) if x.lower().endswith("_roughness_iri.parquet"))
+        df = read_parquet_df(f"{ld}/{f}")
+        num = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c]) and c not in ("Start_Chainage", "End_Chainage")]
+        col = next((c for c in num if "iri" in c.lower()), num[0] if num else None)
+        return int(df[col].notna().sum()) if col else 0
+    except Exception:
+        return 0
 
 
 def _fingerprint(branch: str):
