@@ -16,7 +16,7 @@ Opt-in only (batch line "UPC ZONE PHASE CYCLE STRETCHES" or NSV_MULTI_STRETCH=1)
 branches and work today keep running as before.
 """
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 from config.settings import _ROWS_TOLERANCE, _branch_inventory, _branch_rows
@@ -39,6 +39,9 @@ class Stretch:
     d_dirs: Dict[int, str]       # 1..4 -> Deliverable folder
     backup_base: str             # branch that holds the Lane= folders
     patching_base: str
+    ch_lo: Optional[float] = None    # shared backup: only backup rows with ch_lo <= Start_Chainage < ch_hi belong to this stretch
+    ch_hi: Optional[float] = None
+    dropped: List[str] = field(default_factory=list)   # stretches left out because the backup holds no data for them
 
 
 def _norm(s: str) -> str:
@@ -282,8 +285,96 @@ def discover_stretches(settings) -> List[Stretch]:
             fp = fps[st.n]
             if fp is not None and fp in seen:
                 logger.warning("Stretches S%d and S%d sit on the very same backup data (%d rows, hash %08x) - the backup is not split per "
-                               "stretch, so the survey is NOT run as separate stretches", seen[fp], st.n, fp[0], fp[1])
+                               "stretch", seen[fp], st.n, fp[0], fp[1])
+                if len(set(fps.values())) == 1 and None not in fps.values():
+                    split = split_shared_backup(result, getattr(settings, "upc", ""))
+                    if split:
+                        logger.info("Shared backup: %d stretch(es) kept %s", len(split),
+                                    [(st.n, st.ch_lo, st.ch_hi) for st in split])
+                        return split
+                logger.warning("The survey is NOT run as separate stretches")
                 return []
             if fp is not None:
                 seen[fp] = st.n
     return result
+
+
+def _d1_range(st: Stretch, upc: str) -> Optional[Tuple[float, float]]:
+    """(min, max) LRMS chainage in metres of the stretch's own D1; None when it cannot be read."""
+    try:
+        from src.ingestion.d1_loader import load_d1_context
+        ch = load_d1_context(st.d_dirs[1], upc).lrms_lookup["chainage"].dropna()
+        return (float(ch.min()), float(ch.max())) if len(ch) else None
+    except Exception:
+        return None
+
+
+def _branch_range(branch: str) -> Optional[Tuple[float, float]]:
+    try:
+        import pandas as pd
+        from src.common.fs_utils import list_dir, read_parquet_df
+        lanes = sorted(d.rstrip("/").split("/")[-1] for d in list_dir(branch) if d.rstrip("/").split("/")[-1].startswith("Lane="))
+        ld = f"{branch}/{lanes[0]}"
+        f = next(x for x in sorted(list_dir(ld)) if x.lower().endswith("_roughness_iri.parquet"))
+        ch = pd.to_numeric(read_parquet_df(f"{ld}/{f}")["Start_Chainage"], errors="coerce").dropna()
+        return (float(ch.min()), float(ch.max())) if len(ch) else None
+    except Exception:
+        return None
+
+
+_MIN_COVER = 0.5      # a stretch needs at least half of its own D1 chainage range inside the shared backup
+
+
+def split_shared_backup(result: List[Stretch], upc: str) -> List[Stretch]:
+    """Several stretches sit on ONE backup (same data under every Project= name). Each stretch has its own D files (own D1 chainage
+    range), so the backup is cut by chainage: a stretch takes the backup rows from the middle between its range and the neighbour's.
+    A stretch whose D1 range is mostly outside the backup has no data in Bronze and is left out (listed in .dropped).
+    Returns [] when the ranges cannot be read (= the survey runs as one, as before)."""
+    rng = {st.n: _d1_range(st, upc) for st in result}
+    brng = _branch_range(result[0].backup_base)
+    if brng is None or any(v is None for v in rng.values()):
+        return []
+    keep, dropped = [], []
+    for st in result:
+        lo, hi = rng[st.n]
+        over = max(0.0, min(hi, brng[1]) - max(lo, brng[0]))
+        (keep if over / max(hi - lo, 1.0) >= _MIN_COVER else dropped).append(st)
+    if not keep:
+        return []
+    names = [st.project for st in dropped]
+    for st in dropped:
+        logger.warning("Stretch '%s' (D1 chainage %d..%d) has no backup data (backup covers %d..%d) - left out", st.project,
+                       rng[st.n][0], rng[st.n][1], brng[0], brng[1])
+    keep.sort(key=lambda st: rng[st.n])
+    ranges = [rng[st.n] for st in keep]                      # by the old numbers, before renumbering
+    for i, st in enumerate(keep):
+        st.n = i + 1
+        st.dropped = names
+        if len(keep) > 1:                                   # cut half-way between neighbouring ranges; the outer edges stay open
+            st.ch_lo = None if i == 0 else (ranges[i - 1][1] + ranges[i][0]) / 2
+            st.ch_hi = None if i == len(keep) - 1 else (ranges[i][1] + ranges[i + 1][0]) / 2
+    return keep
+
+
+def slice_branch(branch: str, lo: Optional[float], hi: Optional[float], out_dir: str) -> str:
+    """Copy one backup branch to out_dir keeping only rows with lo <= Start_Chainage < hi (None = open). Returns out_dir."""
+    import os
+    import pandas as pd
+    from src.common.fs_utils import list_dir, read_parquet_df, write_parquet_df
+    for lane in sorted(x for x in list_dir(branch) if x.startswith("Lane=")):
+        for suf in _PART_SUFFIXES:
+            f = next((x for x in sorted(list_dir(f"{branch}/{lane}")) if x.lower().endswith(suf)), None)
+            if not f:
+                continue
+            df = read_parquet_df(f"{branch}/{lane}/{f}")
+            cc = _chain_col(df)
+            if cc is not None:
+                ch = pd.to_numeric(df[cc], errors="coerce")
+                keep = pd.Series(True, index=df.index)
+                if lo is not None:
+                    keep &= ch >= lo
+                if hi is not None:
+                    keep &= ch < hi
+                df = df[keep]
+            write_parquet_df(df, os.path.join(out_dir, lane, f"sliced{suf}"))
+    return out_dir

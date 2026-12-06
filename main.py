@@ -46,7 +46,7 @@ from src.ingestion.d1_loader import load_d1_context
 from src.ingestion.d3_loader import load_d3_conditions
 from src.ingestion.d4_loader import load_d4_potholes
 from src.ingestion.bronze_loader import load_all_raw_defects
-from src.ingestion.stretches import discover_stretches, discover_parts, merge_parts
+from src.ingestion.stretches import discover_stretches, discover_parts, merge_parts, slice_branch
 
 # Processing
 from src.processing.pothole import process_potholes
@@ -165,6 +165,16 @@ def run_pipeline(settings: PipelineSettings) -> Dict[str, Any]:
             if len(parts) >= 2:
                 return _run_parts(run, settings, parts)
         stretches = discover_stretches(settings) if settings.multi_stretch else []
+        if len(stretches) == 1 and stretches[0].dropped:
+            # the backup holds data for only one of the stretches: build that one with its own deliverables
+            import dataclasses
+            st = stretches[0]
+            logger.warning("Only stretch '%s' has backup data; NOT built (no backup in Bronze): %s", st.project, st.dropped)
+            s_1 = dataclasses.replace(settings, multi_stretch=False, d1_dir=st.d_dirs.get(1, ""), d2_dir=st.d_dirs.get(2, ""),
+                                      d3_dir=st.d_dirs.get(3, ""), d4_dir=st.d_dirs.get(4, ""),
+                                      backup_base_dir=st.backup_base, patching_base_dir=st.patching_base)
+            run.result = _run_pipeline(s_1)
+            return run.result
         if settings.multi_stretch and len(stretches) < 2:
             logger.warning("Stretch option is on but %d stretch(es) were found - running the survey as a single one", len(stretches))
         run.result = _run_stretches(settings, stretches) if len(stretches) >= 2 else _run_pipeline(settings)
@@ -202,17 +212,29 @@ def _run_stretches(settings: PipelineSettings, stretches: List[Any]) -> Dict[str
                     st.nsv_date, st.backup_base)
     parts: List[Tuple[Any, Dict[str, Any]]] = []
     offset = 0
+    tmp_dirs: List[str] = []
     for st in stretches:
         logger.info("=" * 80)
         logger.info("STRETCH S%d/%d: %s", st.n, len(stretches), st.project)
+        b_dir, p_dir = st.backup_base, st.patching_base
+        if st.ch_lo is not None or st.ch_hi is not None:        # stretches share one backup: this stretch's chainage slice
+            import tempfile
+            b_dir = slice_branch(st.backup_base, st.ch_lo, st.ch_hi, tempfile.mkdtemp(prefix=f"nsv_s{st.n}_"))
+            p_dir = b_dir if st.patching_base == st.backup_base else slice_branch(
+                st.patching_base, st.ch_lo, st.ch_hi, tempfile.mkdtemp(prefix=f"nsv_p{st.n}_"))
+            logger.info("Shared backup: stretch S%d takes chainage %s .. %s", st.n, st.ch_lo, st.ch_hi)
+            tmp_dirs.extend({b_dir, p_dir})
         s_i = dataclasses.replace(
             settings, multi_stretch=False, d1_dir=st.d_dirs.get(1, ""), d2_dir=st.d_dirs.get(2, ""),
             d3_dir=st.d_dirs.get(3, ""), d4_dir=st.d_dirs.get(4, ""),
-            backup_base_dir=st.backup_base, patching_base_dir=st.patching_base)
+            backup_base_dir=b_dir, patching_base_dir=p_dir)
         coll: Dict[str, Any] = {"n": st.n, "display_offset": offset}
         _run_pipeline(s_i, collect=coll)
         offset = max(offset, max_display_counter(coll["tables"]))
         parts.append((st, coll))
+    import shutil
+    for d in tmp_dirs:
+        shutil.rmtree(d, ignore_errors=True)
 
     tables: Dict[str, pd.DataFrame] = {}
     for name in parts[0][1]["tables"]:
