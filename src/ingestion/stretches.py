@@ -167,6 +167,73 @@ def _nsv_stretches(nsv_upc_root: str) -> Dict[Tuple[str, str], Dict[int, str]]:
     return found
 
 
+_PART_RE = re.compile(r"part[\s_\-]*\d+", re.I)          # 'Backups_Part-1', 'Part 2'
+_PART_SUFFIXES = ("_roughness_iri.parquet", "_rutting.parquet", "_raveling.parquet", "_cracking.parquet", "_patching.parquet")
+
+
+def discover_parts(settings) -> List[Dict]:
+    """A survey whose backup is delivered in PARTS ('Backups_Part-1', 'Backups_Part-2') while the NSV data has no Stretch= split:
+    the parts are pieces of one road (with an overlap), not separate stretches. Returns the best branch of every part, highest
+    priority first (latest upload, then most rows); [] when this is not the case."""
+    if _nsv_stretches(settings.nsv_upc_root):
+        return []
+    by_project: Dict[str, List[Dict]] = {}
+    for b in _backup_branches(settings.backup_upc_root):
+        if _PART_RE.search(b["project"]):
+            by_project.setdefault(b["project"], []).append(b)
+    if len(by_project) < 2:
+        return []
+    parts = [pick_branch(c) for c in by_project.values()]
+    for p in parts:
+        p["rows"] = _branch_rows(p["branch"]) or 0
+    return sorted(parts, key=lambda p: (-p["date"], -p["rows"], p["project"]))
+
+
+def _chain_col(df) -> Optional[str]:
+    return next((c for c in df.columns if str(c).lower() in ("start_chainage", "startchainage")), None)
+
+
+def merge_parts(parts: List[Dict], out_dir: str) -> Dict[str, int]:
+    """Write one merged backup branch (Lane=<L>/merged<suffix>) under out_dir from the parts. Where two parts cover the same
+    chainage (the overlap) the higher-priority part's rows are kept and the others' rows inside its range are dropped, per lane and
+    file kind. Returns {'<lane>/<suffix>': rows} for the log."""
+    import os
+    import pandas as pd
+    from src.common.fs_utils import list_dir, read_parquet_df, write_parquet_df
+    report: Dict[str, int] = {}
+    lanes = sorted({ln for p in parts for ln in list_dir(p["branch"]) if ln.startswith("Lane=")})
+    for lane in lanes:
+        for suf in _PART_SUFFIXES:
+            frames, spans = [], []
+            for p in parts:                                     # priority order
+                ld = f"{p['branch']}/{lane}"
+                f = next((x for x in sorted(list_dir(ld)) if x.lower().endswith(suf)), None)
+                if not f:
+                    continue
+                df = read_parquet_df(f"{ld}/{f}")
+                cc = _chain_col(df)
+                if cc is not None and spans and len(df):
+                    ch = pd.to_numeric(df[cc], errors="coerce")
+                    inside = pd.Series(False, index=df.index)
+                    for lo, hi in spans:
+                        inside |= (ch >= lo) & (ch <= hi)
+                    df = df[~inside]
+                if cc is not None and len(df):
+                    ch = pd.to_numeric(df[cc], errors="coerce")
+                    if ch.notna().any():
+                        spans.append((float(ch.min()), float(ch.max())))
+                frames.append(df)
+            if not frames:
+                continue
+            merged = pd.concat(frames, ignore_index=True)
+            if _chain_col(merged) is None:
+                merged = merged.drop_duplicates()
+            write_parquet_df(merged, os.path.join(out_dir, lane, f"merged{suf}") if not out_dir.startswith("s3://")
+                             else f"{out_dir}/{lane}/merged{suf}")
+            report[f"{lane}/{suf}"] = len(merged)
+    return report
+
+
 def discover_stretches(settings) -> List[Stretch]:
     """The stretches of this survey, in name order (S1, S2, ...).
     The stretches are the NSV Stretch= folders (a cut-short name and its full name count as one). Each gets the backup branch whose

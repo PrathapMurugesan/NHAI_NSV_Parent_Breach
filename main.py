@@ -46,7 +46,7 @@ from src.ingestion.d1_loader import load_d1_context
 from src.ingestion.d3_loader import load_d3_conditions
 from src.ingestion.d4_loader import load_d4_potholes
 from src.ingestion.bronze_loader import load_all_raw_defects
-from src.ingestion.stretches import discover_stretches
+from src.ingestion.stretches import discover_stretches, discover_parts, merge_parts
 
 # Processing
 from src.processing.pothole import process_potholes
@@ -160,11 +160,35 @@ def run_pipeline(settings: PipelineSettings) -> Dict[str, Any]:
     <silver UPC root>/dlm_logs/ (also when the run fails).
     """
     with RunLog(settings) as run:
+        if settings.multi_stretch:
+            parts = discover_parts(settings)
+            if len(parts) >= 2:
+                return _run_parts(run, settings, parts)
         stretches = discover_stretches(settings) if settings.multi_stretch else []
         if settings.multi_stretch and len(stretches) < 2:
             logger.warning("Stretch option is on but %d stretch(es) were found - running the survey as a single one", len(stretches))
         run.result = _run_stretches(settings, stretches) if len(stretches) >= 2 else _run_pipeline(settings)
         return run.result
+
+
+def _run_parts(run: Any, settings: PipelineSettings, parts: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The backup comes in parts of one road (Part-1, Part-2 with an overlap): merge them into one local backup branch and run
+    the survey once on it."""
+    import dataclasses
+    import tempfile
+    logger.info("BACKUP PARTS: %d parts of one road are merged (overlap taken from the first listed): %s", len(parts),
+                [f"{p['project']} ({p['date']}, {p['rows']} rows)" for p in parts])
+    out = tempfile.mkdtemp(prefix="nsv_parts_")
+    try:
+        rep = merge_parts(parts, out)
+        logger.info("BACKUP PARTS merged: %s", rep)
+        s_m = dataclasses.replace(settings, multi_stretch=False, backup_base_dir=out,
+                                  patching_base_dir=out)
+        run.result = _run_pipeline(s_m)
+        return run.result
+    finally:
+        import shutil
+        shutil.rmtree(out, ignore_errors=True)
 
 
 def _run_stretches(settings: PipelineSettings, stretches: List[Any]) -> Dict[str, Any]:
