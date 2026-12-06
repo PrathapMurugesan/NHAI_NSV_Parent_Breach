@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from src.ingestion.stretches import discover_stretches, name_score, pair_names
+from src.ingestion.stretches import cluster_names, discover_stretches, name_score, pair_names
 from src.output.id_keys import apply_run_key, apply_stretch_key, max_display_counter, offset_display_ids
 
 P1 = "2L PS of Chhindwara-Narsinghpur from Km. 97.600 to 210.010 section of NH-547"
@@ -66,17 +66,46 @@ def test_discover_stretches_pairs_each_project_with_latest_full_stretch(tmp_path
         assert "/Lane=" not in s.backup_base and s.backup_base.replace("\\", "/").endswith("Variant=Default")
 
 
-def test_discover_raises_when_a_project_has_no_stretch(tmp_path):
+def test_discover_raises_when_a_stretch_has_no_backup(tmp_path):
     s = _survey(tmp_path)
     import shutil
-    for d in os.listdir(os.path.join(s.nsv_upc_root, "year=2026/month=09/day=19")):
+    for d in os.listdir(os.path.join(s.backup_upc_root, "year=2026/month=09/day=20")):
         if "Saoner" in d:
-            shutil.rmtree(os.path.join(s.nsv_upc_root, "year=2026/month=09/day=19", d))
-    for d in os.listdir(os.path.join(s.nsv_upc_root, "year=2026/month=08/day=24")):
-        if "Saoner" in d:
-            shutil.rmtree(os.path.join(s.nsv_upc_root, "year=2026/month=08/day=24", d))
+            shutil.rmtree(os.path.join(s.backup_upc_root, "year=2026/month=09/day=20", d))
     with pytest.raises(ValueError):
         discover_stretches(s)
+
+
+def test_suffix_generic(tmp_path):
+    s = _survey(tmp_path)
+    bak = tmp_path / "Source=NSV_Backup" / "UPC=U"
+    for proj in (S1 + "_backup", S2 + "_backup_C", "Asphalt", "ROOT"):               # same project with a suffix / old generic names
+        for kind in ("Roughness_IRI", "Rutting", "Raveling", "Cracking"):
+            _touch(str(bak / "year=2026/month=07/day=31" / f"Project={proj}" / "Pavement=Unknown/Variant=Default/Lane=L1" / f"U_{kind}.parquet"))
+    st = discover_stretches(s)
+    assert [x.project for x in st] == sorted([S1, S2, S3])
+    assert all("_backup" not in x.backup_base and "Asphalt" not in x.backup_base and "ROOT" not in x.backup_base for x in st)   # the newer named upload wins
+
+
+def test_cut_short_and_full_stretch_names_are_one_stretch():
+    names = [P1[:70], P2[:80], P3[:70], P1, P2, P3]
+    cl = cluster_names(names)
+    assert len(cl) == 3 and sorted(c[0] for c in cl) == sorted([P1, P2, P3])
+
+
+def test_no_stretch_folders_but_backup_parts_raises(tmp_path):
+    s = _survey(tmp_path)
+    import shutil
+    shutil.rmtree(s.nsv_upc_root)
+    os.makedirs(s.nsv_upc_root)
+    with pytest.raises(ValueError):
+        discover_stretches(s)
+
+
+def test_same_backup_data_under_two_stretches_runs_as_one_survey(tmp_path, monkeypatch):
+    from src.ingestion import stretches
+    monkeypatch.setattr(stretches, "_fingerprint", lambda branch: (100, 1))
+    assert discover_stretches(_survey(tmp_path)) == []
 
 
 def _tables(upc, n_rows):

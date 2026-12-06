@@ -19,7 +19,7 @@ import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
-from config.settings import _branch_inventory
+from config.settings import _ROWS_TOLERANCE, _branch_inventory, _branch_rows
 from src.common.fs_utils import walk_files
 from src.common.logger import get_logger
 
@@ -76,23 +76,61 @@ def pair_names(projects: List[str], stretch_names: List[str]) -> Dict[str, str]:
     return out
 
 
-def _backup_projects(backup_upc_root: str) -> Dict[str, Dict]:
-    """project name -> {'base': branch, 'patch': branch} - for each project the latest upload (then the most complete) that has defect files."""
-    inv = _branch_inventory(backup_upc_root)
-    best: Dict[str, Tuple] = {}
-    for branch, v in inv.items():
+_SUFFIX_RE = re.compile(r"_backup(_[^/]*)?$", re.I)          # 'X_backup', 'X_backup_C', 'X_backup_Jhalanda' are the project X
+
+
+def base_project(name: str) -> str:
+    return _SUFFIX_RE.sub("", name)
+
+
+def _backup_branches(backup_upc_root: str) -> List[Dict]:
+    """Every backup branch that has defect files and a Project= name: {'branch', 'project', 'base', 'date', 'kinds', 'patching'}."""
+    out = []
+    for branch, v in _branch_inventory(backup_upc_root).items():
         m = _PROJECT_RE.search(branch.replace("\\", "/"))
-        if not m or not v["defects"]:
-            continue
-        key = (int(v["date"] or 0), len(v["defects"]))
-        if m.group(1) not in best or key > best[m.group(1)][0]:
-            best[m.group(1)] = (key, branch)
-    res = {}
-    for proj, (_, branch) in best.items():
-        patch = branch if inv[branch]["patching"] else next(
-            (b for b, v in inv.items() if v["patching"] and (_PROJECT_RE.search(b.replace("\\", "/")) or [None, ""])[1] == proj), branch)
-        res[proj] = {"base": branch, "patch": patch}
-    return res
+        if m and v["defects"]:
+            out.append({"branch": branch, "project": m.group(1), "base": base_project(m.group(1)), "date": int(v["date"] or 0),
+                        "kinds": len(v["defects"]), "patching": bool(v["patching"])})
+    return out
+
+
+def cluster_names(names: List[str]) -> List[List[str]]:
+    """Group the Stretch folder names that are the same project (a cut-short name next to the full one). Longest name seeds a cluster."""
+    clusters: List[List[str]] = []
+    for nm in sorted(set(names), key=lambda x: (-len(x), x)):
+        home = next((c for c in clusters if any(name_score(nm, o) > 0 for o in c)), None)
+        if home is None:
+            clusters.append([nm])
+        else:
+            home.append(nm)
+    return clusters
+
+
+def pick_branch(cands: List[Dict]) -> Dict:
+    """Same rule as the single-survey selector: most defect kinds, then latest upload; among equals keep the ones with (nearly) the most rows."""
+    ranked = sorted(cands, key=lambda c: (-c["kinds"], -c["date"], c["branch"]))
+    top = [c for c in ranked if c["kinds"] == ranked[0]["kinds"]]
+    if len(top) > 1:
+        rows = {c["branch"]: _branch_rows(c["branch"]) for c in top}
+        known = [r for r in rows.values() if r]
+        if known:
+            best = max(known)
+            top = [c for c in top if rows[c["branch"]] is None or rows[c["branch"]] >= _ROWS_TOLERANCE * best]
+    return top[0]
+
+
+def _fingerprint(branch: str):
+    """(rows, short hash) of the first lane's Roughness_IRI file - equal values = the very same data; None if it cannot be read."""
+    try:
+        import pandas as pd
+        from src.common.fs_utils import list_dir, read_parquet_df
+        lanes = sorted(d.rstrip("/").split("/")[-1] for d in list_dir(branch) if d.rstrip("/").split("/")[-1].startswith("Lane="))
+        ld = f"{branch}/{lanes[0]}"
+        f = next(x for x in sorted(list_dir(ld)) if x.lower().endswith("_roughness_iri.parquet"))
+        df = read_parquet_df(f"{ld}/{f}")
+        return len(df), int(pd.util.hash_pandas_object(df, index=False).sum()) & 0xFFFFFFFF
+    except Exception:
+        return None
 
 
 def _nsv_stretches(nsv_upc_root: str) -> Dict[Tuple[str, str], Dict[int, str]]:
@@ -110,23 +148,55 @@ def _nsv_stretches(nsv_upc_root: str) -> Dict[Tuple[str, str], Dict[int, str]]:
 
 
 def discover_stretches(settings) -> List[Stretch]:
-    """The stretches of this survey, in project-name order (S1, S2, ...). Raises when a backup project has no NSV stretch folder."""
-    projects = _backup_projects(settings.backup_upc_root)
+    """The stretches of this survey, in name order (S1, S2, ...).
+    The stretches are the NSV Stretch= folders (a cut-short name and its full name count as one). Each gets the backup branch whose
+    Project= name matches it (a '_backup...' suffix is ignored); old generic projects ('Asphalt', 'ROOT', 'BT', ...) that match no
+    stretch are left out. Raises when a stretch has no backup, or when the backup is ambiguous / has parts without a stretch split.
+    Returns [] (= run the survey as one) when only one stretch is found or when two stretches sit on the very same backup data."""
+    branches = _backup_branches(settings.backup_upc_root)
     nsv = _nsv_stretches(settings.nsv_upc_root)
-    if not projects:
+    if not branches:
         return []
-    names = sorted({name for (_, name) in nsv})
-    pairs = pair_names(sorted(projects), names)
-    missing = [p for p in projects if p not in pairs]
-    if missing:
-        raise ValueError("No NSV Stretch= folder found for backup project(s): " + "; ".join(missing)
-                         + f"  (Stretch folders: {names})")
+    if not nsv:
+        raise ValueError("The backup has " + str(len({b["project"] for b in branches})) + " project folder(s) (" +
+                         "; ".join(sorted({b["project"] for b in branches})) + ") but the NSV data has no Stretch= folders - "
+                         "no stretch split to pair them with")
+    clusters = cluster_names([name for (_, name) in nsv])
+    cands: Dict[int, List[Dict]] = {i: [] for i in range(len(clusters))}
+    ignored = []
+    for b in branches:
+        scores = [(max(name_score(b["base"], nm) for nm in c), i) for i, c in enumerate(clusters)]
+        scores = [x for x in scores if x[0] > 0]
+        if not scores:
+            ignored.append(b["project"])
+            continue
+        scores.sort(reverse=True)
+        if len(scores) > 1 and scores[0][0] == scores[1][0]:
+            raise ValueError(f"Backup project '{b['project']}' matches several Stretch folders equally")
+        cands[scores[0][1]].append(b)
+    if ignored:
+        logger.info("Stretches: backup project(s) matching no Stretch folder are left out: %s", sorted(set(ignored)))
     result: List[Stretch] = []
-    for i, proj in enumerate(sorted(projects), 1):
-        want = _norm(pairs[proj])
-        cands = [(date, name, dirs) for (date, name), dirs in nsv.items() if _norm(name) == want]
-        date, name, dirs = sorted(cands, key=lambda t: (t[0], len(t[1])), reverse=True)[0]       # latest upload of that stretch
-        result.append(Stretch(n=i, project=proj, stretch_name=name, nsv_date=date,
-                              d_dirs={d: dirs[d] for d in sorted(dirs)},
-                              backup_base=projects[proj]["base"], patching_base=projects[proj]["patch"]))
+    for i, c in sorted(enumerate(clusters), key=lambda t: t[1][0]):
+        if not cands[i]:
+            raise ValueError(f"No backup branch (Project=) found for NSV stretch '{c[0]}'")
+        best = pick_branch(cands[i])
+        nsv_keys = [(date, name) for (date, name) in nsv if name in c]
+        date, name = sorted(nsv_keys, key=lambda t: (t[0], len(t[1])), reverse=True)[0]       # latest upload of that stretch
+        dirs = nsv[(date, name)]
+        patch_c = [x for x in cands[i] if x["patching"]]
+        patch = best["branch"] if best["patching"] else (sorted(patch_c, key=lambda x: -x["date"])[0]["branch"] if patch_c else best["branch"])
+        result.append(Stretch(n=len(result) + 1, project=c[0], stretch_name=name, nsv_date=date,
+                              d_dirs={d: dirs[d] for d in sorted(dirs)}, backup_base=best["branch"], patching_base=patch))
+    if len(result) >= 2:
+        fps = {st.n: _fingerprint(st.backup_base) for st in result}
+        seen: Dict = {}
+        for st in result:
+            fp = fps[st.n]
+            if fp is not None and fp in seen:
+                logger.warning("Stretches S%d and S%d sit on the very same backup data (%d rows, hash %08x) - the backup is not split per "
+                               "stretch, so the survey is NOT run as separate stretches", seen[fp], st.n, fp[0], fp[1])
+                return []
+            if fp is not None:
+                seen[fp] = st.n
     return result
