@@ -132,11 +132,19 @@ def audit(upc, z, p, c):
             n = int(dd.duplicated().sum())
             if n:
                 emit(f"  ID   {t}.display_defect_id: {n} duplicate value(s)"); why.append(f"{t} duplicate display ids")
+        if t == "master_chainage" and len(df) and any(k > 0 for k in tag_rows):
+            ck = [c for c in ("nh_number", "section_code", "carriageway", "direction", "lane") if c in df.columns]
+            cc = "start_chainage" if "start_chainage" in df.columns else next((c for c in df.columns if "chainage" in c.lower()), None)
+            if cc:
+                dup = int(df.duplicated([cc] + ck, keep=False).sum())
+                emit(f"  master_chainage: {len(df)} rows, no stretch tag; rows sharing {[cc] + ck}: {dup}"
+                     + ("  <- two stretches write the same chainage with nothing to tell them apart" if dup else ""))
+                if dup: notes.append("master_chainage")
         if t not in CH_TABLES or "start_chainage" not in df.columns:
             continue
         df = df.assign(_ch=pd.to_numeric(df["start_chainage"], errors="coerce"), _tag=tg)
         df["_lane"] = df["lane"].astype(str) if "lane" in df.columns else "-"
-        key = ["_lane", "_ch"] + (["side"] if "side" in df.columns else [])
+        key = ["_lane", "_ch"] + [c for c in ("side", "standard") if c in df.columns]      # a 10 m cell has one row per standard (CA / IRC)
         for k, v in df.groupby("_tag"):
             if v["_ch"].notna().any():
                 r = ranges_by_stretch[int(k)]
@@ -149,8 +157,8 @@ def audit(upc, z, p, c):
         tags = sorted(k for k in df["_tag"].unique() if k > 0)
         for i, a in enumerate(tags):
             for b in tags[i + 1:]:
-                A = df[df["_tag"] == a].drop_duplicates(key).set_index(key)
-                B = df[df["_tag"] == b].drop_duplicates(key).set_index(key)
+                A = df[df["_tag"] == a].drop_duplicates(key).set_index(key, drop=False)
+                B = df[df["_tag"] == b].drop_duplicates(key).set_index(key, drop=False)
                 common = A.index.intersection(B.index)
                 if not len(common):
                     continue
