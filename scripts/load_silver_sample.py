@@ -142,6 +142,16 @@ def discover(bucket, root, region, limit):
     return chosen
 
 
+def clickhouse_container() -> str:
+    raw = run(["docker", "ps", "--format", "{{.Names}}\t{{.Image}}"])
+    for line in raw.splitlines():
+        name, _, image = line.partition("\t")
+        if "clickhouse" in name.lower() or "clickhouse" in image.lower():
+            print(f"Using Docker container: {name}", flush=True)
+            return name
+    raise SystemExit("ClickHouse is running, but no clickhouse container was found.")
+
+
 class ClickHouse:
     def __init__(self):
         self.allow_server_credentials = False
@@ -159,10 +169,7 @@ class ClickHouse:
         elif shutil.which("clickhouse"):
             binary = ["clickhouse", "client"]
         else:
-            raise SystemExit(
-                "clickhouse-client is not installed on this machine. "
-                "Run this on the EC2 where ClickHouse is already running."
-            )
+            binary = ["docker", "exec", "-i", clickhouse_container(), "clickhouse-client"]
         return [
             *binary,
             "--user", "default",

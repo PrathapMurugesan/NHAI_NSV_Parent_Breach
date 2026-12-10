@@ -6,16 +6,20 @@
 #   bash scripts/init_clickhouse.sh
 set -euo pipefail
 
-# User default, no password. clickhouse-client is the package symlink.
-# Some installs only put the clickhouse binary on PATH.
+# User default, no password. The server runs in Docker on this EC2
+# (dhms-clickhouse.service). The host has no clickhouse-client binary.
 if command -v clickhouse-client >/dev/null 2>&1; then
   ch=(clickhouse-client)
 elif command -v clickhouse >/dev/null 2>&1; then
   ch=(clickhouse client)
 else
-  echo "clickhouse-client is not installed on $(hostname)." >&2
-  echo "This command has to run on the EC2 where ClickHouse is already running." >&2
-  exit 127
+  container="$(docker ps --format '{{.Names}} {{.Image}}' | awk 'BEGIN{IGNORECASE=1} /clickhouse/{print $1; exit}')"
+  if [[ -z "${container}" ]]; then
+    echo "ClickHouse is running, but no container with clickhouse in the name or image was found." >&2
+    exit 127
+  fi
+  echo "Using Docker container: ${container}"
+  ch=(docker exec -i "$container" clickhouse-client)
 fi
 
 args=(--user default)
