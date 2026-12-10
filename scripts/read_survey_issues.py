@@ -6,7 +6,7 @@ Does not use batch files. For each Zone/Phase/Cycle/UPC it reads:
 
     dlm_kpi_new/*.parquet          which tables are actually there
     dlm_logs/run_summary.csv       latest status, table count, DQ, error
-    dlm_logs/run_<time>.log        the error / traceback from that run
+    dlm_logs/run_<time>.log        the full log of the latest run
     dlm_logs/dq_report.csv         FAILED checks
 
 Usage (from the repo root, on the EC2 that can read the bucket):
@@ -108,25 +108,6 @@ def latest_summary(text):
     return rows[-1] if rows else {}
 
 
-def issue_from_log(text: str) -> str:
-    if not text:
-        return "(no run log)"
-    lines = text.splitlines()
-    start = None
-    for i, line in enumerate(lines):
-        if line.startswith("Traceback (most recent call last):"):
-            start = i
-    if start is not None:
-        return "\n".join(lines[start:])
-    picked = [
-        line for line in lines
-        if any(word in line for word in ("ERROR", "Error", "Exception", "WARNING", "empty", "skipping", "missing"))
-    ]
-    if picked:
-        return "\n".join(picked[-40:])
-    return "\n".join(lines[-30:])
-
-
 def dq_failures(text: str) -> str:
     if not text:
         return "(no dq_report.csv)"
@@ -183,8 +164,8 @@ def report_one(client, bucket, root, zone, phase, cycle, upc) -> str:
             )
         )
     parts.append(f"log_file: {log_name or '(none)'}")
-    parts.append("--- issue ---")
-    parts.append(issue_from_log(log_text))
+    parts.append("--- full log ---")
+    parts.append(log_text if log_text else "(no run log)")
     parts.append("--- dq FAIL ---")
     parts.append(dq_failures(dq_text))
     return "\n".join(parts)
