@@ -16,6 +16,7 @@ parquet row count must equal the ClickHouse count for that survey.
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime
@@ -153,8 +154,17 @@ class ClickHouse:
                 raise
 
     def command(self):
+        if shutil.which("clickhouse-client"):
+            binary = ["clickhouse-client"]
+        elif shutil.which("clickhouse"):
+            binary = ["clickhouse", "client"]
+        else:
+            raise SystemExit(
+                "clickhouse-client is not installed on this machine. "
+                "Run this on the EC2 where ClickHouse is already running."
+            )
         return [
-            "clickhouse-client",
+            *binary,
             "--user", "default",
             "--database", "silver",
             "--receive_timeout", "600",
