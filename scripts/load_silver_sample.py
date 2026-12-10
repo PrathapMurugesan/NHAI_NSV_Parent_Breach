@@ -142,11 +142,18 @@ def discover(bucket, root, region, limit):
     return chosen
 
 
+CONTAINER = ""
+
+
 def clickhouse_container() -> str:
+    global CONTAINER
+    if CONTAINER:
+        return CONTAINER
     raw = run(["docker", "ps", "--format", "{{.Names}}\t{{.Image}}"])
     for line in raw.splitlines():
         name, _, image = line.partition("\t")
         if "clickhouse" in name.lower() or "clickhouse" in image.lower():
+            CONTAINER = name
             print(f"Using Docker container: {name}", flush=True)
             return name
     raise SystemExit("ClickHouse is running, but no clickhouse container was found.")
@@ -182,9 +189,12 @@ class ClickHouse:
         return run(self.command(), sql)
 
     def s3_sql(self, sql):
+        settings = [
+            "input_format_parquet_skip_columns_with_unsupported_types_in_schema_inference = 1",
+        ]
         if self.allow_server_credentials:
-            return sql.rstrip().rstrip(";") + "\nSETTINGS s3_allow_server_credentials_in_user_queries = 1"
-        return sql
+            settings.append("s3_allow_server_credentials_in_user_queries = 1")
+        return sql.rstrip().rstrip(";") + "\nSETTINGS " + ", ".join(settings)
 
     def read(self, sql):
         statement = sql.rstrip().rstrip(";") + "\nFORMAT TSV"
@@ -197,10 +207,18 @@ def s3_url(bucket, region, key):
 
 def table_columns(ch, table):
     raw = ch.read(
-        "SELECT name FROM system.columns "
+        "SELECT name, type FROM system.columns "
         f"WHERE database = 'silver' AND table = {sql_str(table)} ORDER BY position"
     )
-    return [line for line in raw.splitlines() if line]
+    columns = []
+    types = {}
+    for line in raw.splitlines():
+        if not line:
+            continue
+        name, typ = line.split("\t", 1)
+        columns.append(name)
+        types[name] = typ
+    return columns, types
 
 
 def parquet_columns(ch, url):
@@ -208,16 +226,24 @@ def parquet_columns(ch, url):
     return [line.split("\t", 1)[0] for line in raw.splitlines() if line]
 
 
-def check_columns(table, ch_cols, file_cols):
-    missing = [name for name in ch_cols if name not in file_cols and name not in PATH_COLUMNS]
-    extra = [name for name in file_cols if name not in ch_cols]
-    if missing or extra:
-        raise RuntimeError(
-            f"{table} column mismatch. missing_in_parquet={missing} extra_in_parquet={extra}"
-        )
+def null_only_columns(table, columns, types, file_cols):
+    """Parquet stores an all-null column as type 'null'. ClickHouse 24.8 cannot read that type, so those values are inserted as NULL."""
+    missing = []
+    for name in columns:
+        if name in file_cols or name in PATH_COLUMNS:
+            continue
+        if not types[name].startswith("Nullable("):
+            raise RuntimeError(
+                f"{table}.{name} is missing from the parquet file and is not nullable"
+            )
+        missing.append(name)
+    extra = [name for name in file_cols if name not in columns]
+    if extra:
+        raise RuntimeError(f"{table} has parquet columns that are not in ClickHouse: {extra}")
+    return missing
 
 
-def select_list(columns, survey):
+def select_list(columns, types, survey, file_cols):
     values = {
         "zone": survey["zone"],
         "phase": survey["phase"],
@@ -228,32 +254,43 @@ def select_list(columns, survey):
     for name in columns:
         if name in values:
             parts.append(f"{sql_str(values[name])} AS {ident(name)}")
+        elif name not in file_cols:
+            parts.append(f"CAST(NULL AS {types[name]}) AS {ident(name)}")
         else:
             parts.append(ident(name))
     return ", ".join(parts)
 
 
-def load_one(ch, bucket, region, survey, table):
-    key = f"{survey['prefix']}/{table}.parquet"
-    url = s3_url(bucket, region, key)
-    columns = table_columns(ch, table)
-    if not columns:
-        raise RuntimeError(f"silver.{table} does not exist. Run silver_18_tables.sql first.")
-    check_columns(table, columns, parquet_columns(ch, url))
-    source_count = int(ch.read(f"SELECT count() FROM s3({sql_str(url)}, 'Parquet')"))
-    insert = (
-        f"INSERT INTO silver.{ident(table)} ({', '.join(ident(c) for c in columns)}) "
-        f"SELECT {select_list(columns, survey)} FROM s3({sql_str(url)}, 'Parquet')"
-    )
-    ch.query(ch.s3_sql(insert))
-    where = " AND ".join(
+def survey_where(survey):
+    return " AND ".join(
         f"{ident(name)} = {sql_str(survey[key_name])}"
         for name, key_name in (("zone", "zone"), ("phase", "phase"), ("cycle", "cycle"), ("upc_code", "upc"))
     )
+
+
+def load_one(ch, bucket, region, survey, table):
+    key = f"{survey['prefix']}/{table}.parquet"
+    url = s3_url(bucket, region, key)
+    columns, types = table_columns(ch, table)
+    if not columns:
+        raise RuntimeError(f"silver.{table} does not exist. Run silver_18_tables.sql first.")
+    file_cols = parquet_columns(ch, url)
+    null_columns = null_only_columns(table, columns, types, file_cols)
+    source_count = int(ch.read(f"SELECT count() FROM s3({sql_str(url)}, 'Parquet')"))
+    where = survey_where(survey)
+    ch.query(
+        f"DELETE FROM silver.{ident(table)} WHERE {where} SETTINGS mutations_sync = 1"
+    )
+    insert = (
+        f"INSERT INTO silver.{ident(table)} ({', '.join(ident(c) for c in columns)}) "
+        f"SELECT {select_list(columns, types, survey, file_cols)} "
+        f"FROM s3({sql_str(url)}, 'Parquet')"
+    )
+    ch.query(ch.s3_sql(insert))
     loaded = int(ch.read(f"SELECT count() FROM silver.{ident(table)} WHERE {where}"))
     if loaded != source_count:
         raise RuntimeError(f"{table} row mismatch parquet={source_count} clickhouse={loaded}")
-    return source_count, loaded
+    return source_count, loaded, null_columns
 
 
 def main():
@@ -283,11 +320,13 @@ def main():
     lines = []
     for survey in surveys:
         for table in TABLES:
-            source_count, loaded = load_one(ch, bucket, args.region, survey, table)
+            source_count, loaded, null_columns = load_one(ch, bucket, args.region, survey, table)
             line = (
                 f"PASS {survey['zone']} {survey['phase']} {survey['cycle']} {survey['upc']} "
                 f"{table} parquet={source_count} clickhouse={loaded}"
             )
+            if null_columns:
+                line += " null_columns=" + ",".join(null_columns)
             print(line, flush=True)
             lines.append(line)
     log_path.write_text("\n".join(lines) + "\n")
